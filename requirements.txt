@@ -1,0 +1,21 @@
+# Recommended: Python 3.10 - 3.12 (e.g. `py -3.12 -m venv .venv`)
+coqui-tts[codec]>=0.25.0
+torch>=2.1.0
+torchaudio>=2.1.0
+librosa>=0.10.2
+soundfile>=0.12.1
+pydub>=0.25.1
+imageio-ffmpeg>=0.5.1
+noisereduce>=3.0.2
+scipy>=1.11.0
+matplotlib>=3.8.0
+ipywidgets>=8.1.0
+numpy>=1.24.0,<2.1.0
+six>=1.16.0
+transformers>=4.57.0,<5.0.0
+spacy>=3.7.0
+f5-tts>=1.1.0
+qwen-tts>=0.1.1
+fastapi>=0.115.0
+uvicorn>=0.30.0
+python-multipart>=0.0.9

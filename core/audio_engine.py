@@ -1,0 +1,233 @@
+"""Audio loading, editing, analysis, and export utilities powered by imageio-ffmpeg and librosa."""
+
+from __future__ import annotations
+
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+import imageio_ffmpeg
+import librosa
+import noisereduce as nr
+import numpy as np
+import soundfile as sf
+from scipy.signal import butter, sosfilt
+
+FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
+SUPPORTED_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".webm", ".wma"}
+
+
+@dataclass
+class AudioEditOptions:
+    """Parameters for cleaning and shaping a raw voice sample."""
+
+    start_sec: float = 0.0
+    end_sec: float | None = None
+    apply_highpass: bool = True
+    highpass_hz: int = 80
+    apply_lowpass: bool = False
+    lowpass_hz: int = 10000
+    apply_denoise: bool = True
+    denoise_strength: float = 0.75
+    remove_silence: bool = True
+    silence_top_db: int = 28
+    pause_gap_sec: float = 0.25
+    speed_factor: float = 1.0
+    pitch_semitones: float = 0.0
+    fade_in_ms: int = 20
+    fade_out_ms: int = 40
+    target_sr: int = 22050
+    target_peak_dbfs: float = -1.0
+
+
+def load_audio(path: Path, target_sr: int = 22050) -> tuple[np.ndarray, int]:
+    """Decode any audio format into a mono float32 array using bundled ffmpeg."""
+    if not path.exists():
+        raise FileNotFoundError(f"Audio file not found: {path}")
+
+    cmd = [
+        FFMPEG_EXE,
+        "-v",
+        "error",
+        "-i",
+        str(path),
+        "-ac",
+        "1",
+        "-ar",
+        str(target_sr),
+        "-f",
+        "f32le",
+        "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, check=True)
+    audio = np.frombuffer(res.stdout, dtype=np.float32).copy()
+    if audio.size == 0:
+        raise ValueError(f"Decoded audio is empty: {path.name}")
+    return np.clip(audio, -1.0, 1.0), target_sr
+
+
+def export_mp3(wav_path: Path, mp3_path: Path, bitrate: str = "192k") -> None:
+    """Convert a WAV file to MP3 using bundled ffmpeg."""
+    subprocess.run(
+        [FFMPEG_EXE, "-y", "-v", "error", "-i", str(wav_path), "-b:a", bitrate, str(mp3_path)],
+        check=True,
+    )
+
+
+def compute_waveform_peaks(audio: np.ndarray, num_bars: int = 240) -> list[float]:
+    """Downsample audio amplitude into normalized peak bars for UI visualization."""
+    if audio.size == 0:
+        return []
+    step = max(1, len(audio) // num_bars)
+    trimmed = audio[: step * min(num_bars, len(audio) // step)]
+    if trimmed.size == 0:
+        return [float(np.max(np.abs(audio)))]
+    bars = np.max(np.abs(trimmed.reshape(-1, step)), axis=1)
+    return [round(float(x), 4) for x in bars]
+
+
+def audio_stats(audio: np.ndarray, sr: int) -> dict[str, float | int]:
+    """Return duration, sample rate, and peak/RMS dBFS metrics."""
+    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+    rms = float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0
+    peak_db = round(20.0 * np.log10(max(peak, 1e-9)), 2)
+    rms_db = round(20.0 * np.log10(max(rms, 1e-9)), 2)
+    return {
+        "duration_sec": round(len(audio) / sr, 2),
+        "sample_rate": sr,
+        "peak_dbfs": peak_db,
+        "rms_dbfs": rms_db,
+    }
+
+
+def _extract_noise_clip(y: np.ndarray, sr: int, window_sec: float = 0.4) -> np.ndarray | None:
+    """Find the quietest non-silent window to use as the room-noise floor profile."""
+    win = int(window_sec * sr)
+    if len(y) < win * 2:
+        return None
+    hop = max(1, win // 2)
+    best_rms = float("inf")
+    best_slice = None
+    for start in range(0, len(y) - win + 1, hop):
+        seg = y[start : start + win]
+        rms = float(np.sqrt(np.mean(np.square(seg))))
+        if 1e-6 < rms < best_rms:
+            best_rms = rms
+            best_slice = seg
+    return best_slice
+
+
+def _denoise_audio(y: np.ndarray, sr: int, strength: float) -> np.ndarray:
+    """Two-stage spectral noise reduction using an auto-detected room-noise floor."""
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 0 or y.size == 0:
+        return y
+
+    y_noise = _extract_noise_clip(y, sr)
+
+    # Stage 1: Stationary reduction targets constant fan/AC/mic hiss using the noise floor
+    out = nr.reduce_noise(
+        y=y,
+        sr=sr,
+        y_noise=y_noise,
+        stationary=True,
+        prop_decrease=s,
+        n_std_thresh_stationary=max(0.8, 1.8 - 0.8 * s),
+        n_fft=1024,
+    ).astype(np.float32)
+
+    # Stage 2: Gentle non-stationary pass cleans varying room/ambient noise
+    if s >= 0.35:
+        out = nr.reduce_noise(
+            y=out,
+            sr=sr,
+            stationary=False,
+            prop_decrease=min(0.85, s * 0.65),
+            n_fft=1024,
+        ).astype(np.float32)
+
+    return out
+
+
+def _apply_fades(y: np.ndarray, sr: int, fade_in_ms: int, fade_out_ms: int) -> np.ndarray:
+    """Apply smooth linear fade-in and fade-out to avoid clicks."""
+    n = len(y)
+    if fade_in_ms > 0:
+        fi = min(n // 2, int(sr * fade_in_ms / 1000))
+        if fi > 0:
+            y[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)
+    if fade_out_ms > 0:
+        fo = min(n // 2, int(sr * fade_out_ms / 1000))
+        if fo > 0:
+            y[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
+    return y
+
+
+def edit_audio(audio: np.ndarray, sr: int, opts: AudioEditOptions) -> tuple[np.ndarray, int]:
+    """Run the full non-destructive audio editing pipeline."""
+    start_idx = max(0, int(opts.start_sec * sr))
+    end_idx = len(audio) if opts.end_sec is None or opts.end_sec <= 0 else min(len(audio), int(opts.end_sec * sr))
+    if end_idx <= start_idx:
+        raise ValueError("End time must be greater than start time.")
+
+    y = audio[start_idx:end_idx].copy()
+
+    if sr != opts.target_sr:
+        y = librosa.resample(y, orig_sr=sr, target_sr=opts.target_sr)
+        sr = opts.target_sr
+
+    if opts.apply_highpass and 0 < opts.highpass_hz < sr // 2:
+        sos = butter(4, opts.highpass_hz, btype="highpass", fs=sr, output="sos")
+        y = sosfilt(sos, y).astype(np.float32)
+
+    if opts.apply_lowpass and 0 < opts.lowpass_hz < sr // 2:
+        sos = butter(4, opts.lowpass_hz, btype="lowpass", fs=sr, output="sos")
+        y = sosfilt(sos, y).astype(np.float32)
+
+    if opts.apply_denoise and opts.denoise_strength > 0:
+        y = _denoise_audio(y, sr, opts.denoise_strength)
+
+    if opts.remove_silence and y.size > 0:
+        intervals = librosa.effects.split(y, top_db=opts.silence_top_db)
+        if len(intervals) > 0:
+            gap = np.zeros(int(opts.pause_gap_sec * sr), dtype=np.float32)
+            chunks = []
+            for idx, (s, e) in enumerate(intervals):
+                chunks.append(y[s:e])
+                if idx < len(intervals) - 1 and gap.size > 0:
+                    chunks.append(gap)
+            y = np.concatenate(chunks)
+
+    if abs(opts.speed_factor - 1.0) > 1e-3:
+        y = librosa.effects.time_stretch(y, rate=float(opts.speed_factor)).astype(np.float32)
+
+    if abs(opts.pitch_semitones) > 1e-3:
+        y = librosa.effects.pitch_shift(y, sr=sr, n_steps=float(opts.pitch_semitones)).astype(np.float32)
+
+    y = _apply_fades(y, sr, opts.fade_in_ms, opts.fade_out_ms)
+
+    peak = float(np.max(np.abs(y))) if y.size else 0.0
+    if peak > 0:
+        target_amp = 10.0 ** (opts.target_peak_dbfs / 20.0)
+        y = (y / peak) * target_amp
+
+    return y.astype(np.float32), sr
+
+
+def save_wav(path: Path, audio: np.ndarray, sr: int) -> None:
+    """Write float32 audio to a WAV file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(path), audio, sr)
+
+
+def convert_to_engine_wav(src_path: Path, dest_wav: Path, target_sr: int) -> Path:
+    """Convert any raw/cleaned audio file to a normalized mono WAV at the engine's native sample rate."""
+    if dest_wav.exists() and dest_wav.stat().st_mtime >= src_path.stat().st_mtime:
+        return dest_wav
+    dest_wav.parent.mkdir(parents=True, exist_ok=True)
+    audio, sr = load_audio(src_path, target_sr=target_sr)
+    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+    if peak > 0:
+        audio = (audio / peak) * (10.0 ** (-1.0 / 20.0))
+    save_wav(dest_wav, audio.astype(np.float32), sr)
+    return dest_wav

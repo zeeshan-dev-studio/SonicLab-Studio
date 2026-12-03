@@ -1,0 +1,17 @@
+# Python & Virtual Environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Runtime User Audio, Profiles & Generated Outputs
+audio_raw/
+audio_cleaned/
+voice_profiles/
+outputs/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

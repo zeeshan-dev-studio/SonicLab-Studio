@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Voice Cloning Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <h1>Voice Cloning Studio</h1>
+        <p class="subtitle">Multi-Engine Local Voice Cloning (XTTS-v2, F5-TTS &amp; Qwen3-TTS)</p>
+      </div>
+    </div>
+    <div class="status-bar">
+      <button id="theme-toggle-btn" class="btn secondary small" type="button" aria-label="Toggle Dark/Light Mode">☀️ Light</button>
+      <button id="unload-models-btn" class="btn secondary small" type="button" title="Unload loaded AI models to free GPU/RAM">Free GPU/RAM</button>
+      <span id="device-badge" class="badge">Device: ...</span>
+      <span id="model-badge" class="badge">Model: Standby</span>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="profiles">1. Voice Profiles</button>
+    <button class="tab" data-tab="editor">2. Record &amp; Edit Audio</button>
+    <button class="tab" data-tab="generator">3. Voice Generator</button>
+    <button class="tab" data-tab="batch">4. Batch &amp; Library</button>
+  </nav>
+
+  <main class="container">
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- TAB 1: VOICE PROFILES -->
+    <section id="tab-profiles" class="panel active">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Create Profile &amp; Add Voice Samples</h2>
+          <p class="muted">Create a profile first, then record or upload voice samples for that person. All samples are combined when you manually trigger training.</p>
+
+          <div class="field">
+            <label for="profile-name-input">1. Create New Profile</label>
+            <div class="row">
+              <input id="profile-name-input" type="text" placeholder="e.g. Zeeshan" />
+              <button id="create-profile-btn" class="btn primary">Create Profile</button>
+            </div>
+          </div>
+
+          <hr class="divider" />
+
+          <div class="field">
+            <label for="target-profile-select">2. Add Existing Cleaned Samples to Profile</label>
+            <select id="target-profile-select"></select>
+          </div>
+
+          <div class="field">
+            <label>Select Raw or Cleaned Audio (<code>audio_raw/</code> &amp; <code>audio_cleaned/</code>)</label>
+            <div id="cleaned-checkboxes" class="check-list"></div>
+            <span class="hint">Raw files are automatically converted to each engine's native WAV format (22.05 kHz for XTTS-v2, 24 kHz for F5-TTS &amp; Qwen3-TTS).</span>
+          </div>
+
+          <button id="add-samples-btn" class="btn secondary">Add Selected Samples to Profile</button>
+
+          <div id="learn-progress-box" class="progress-box hidden">
+            <div class="progress-header">
+              <span id="learn-progress-label">Training voice profile...</span>
+              <span id="learn-progress-timer" class="timer-pill">0.0s</span>
+            </div>
+            <div class="progress-track"><div id="learn-progress-fill" class="progress-fill"></div></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Saved Voice Profiles (<code>voice_profiles/</code>)</h2>
+          <p class="muted small">
+            <strong>Train</strong> extracts XTTS-v2 embeddings (skips automatically if already up to date).
+            <strong>F5-TTS</strong> is zero-shot and works directly on any profile with samples—no training needed.
+          </p>
+          <div id="profiles-list" class="list-box"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: AUDIO EDITOR -->
+    <section id="tab-editor" class="panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Source Audio</h2>
+          <div class="field">
+            <label for="editor-profile-select">Target Voice Profile (required before recording/uploading)</label>
+            <div class="row">
+              <select id="editor-profile-select"></select>
+              <button id="go-create-profile-btn" class="btn secondary small">+ New Profile</button>
+            </div>
+            <span id="editor-profile-hint" class="hint">Recordings and cleaned WAVs are saved under the selected profile.</span>
+          </div>
+
+          <div class="row">
+            <label id="raw-upload-label" class="file-btn">
+              Upload Audio (.mp3, .m4a, .wav...)
+              <input type="file" id="raw-upload-input" accept="audio/*" hidden />
+            </label>
+            <button id="mic-record-btn" class="btn secondary">Record Microphone</button>
+            <span id="mic-timer" class="muted"></span>
+          </div>
+
+          <div class="field">
+            <label for="raw-file-select">Select Raw File (<code>audio_raw/</code>)</label>
+            <div class="row">
+              <select id="raw-file-select"></select>
+              <button id="inspect-raw-btn" class="btn secondary">Load</button>
+              <button id="delete-raw-btn" class="btn danger">Delete</button>
+            </div>
+          </div>
+
+          <div class="wave-box">
+            <div class="wave-header">
+              <span>Original Waveform</span>
+              <span id="raw-stats" class="muted">No file loaded</span>
+            </div>
+            <canvas id="raw-wave-canvas" width="600" height="90"></canvas>
+            <audio id="raw-audio-player" controls></audio>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Edit &amp; Clean Controls</h2>
+          <div class="controls-grid">
+            <div class="field">
+              <label for="edit-start">Start (sec)</label>
+              <input id="edit-start" type="number" step="0.5" min="0" value="0" />
+              <span class="hint">Skip intro clicks/silence before speech starts.</span>
+            </div>
+            <div class="field">
+              <label for="edit-end">End (sec, blank = end)</label>
+              <input id="edit-end" type="number" step="0.5" min="0" placeholder="Full" />
+              <span class="hint">Keep 15–25s of natural speech for best accent &amp; tone capture.</span>
+            </div>
+            <div class="field">
+              <label for="edit-denoise">Denoise Strength: <span id="val-denoise">75%</span></label>
+              <input id="edit-denoise" type="range" min="0" max="1" step="0.05" value="0.75" />
+              <span class="hint">Use 40–65% to preserve natural accent/formants; 75–90% only for heavy fan/AC noise.</span>
+            </div>
+            <div class="field">
+              <label for="edit-silence-db">Silence Threshold: <span id="val-silence-db">28 dB</span></label>
+              <input id="edit-silence-db" type="range" min="12" max="50" step="1" value="28" />
+              <span class="hint">Use 22–28 dB to trim dead air; raise to 35+ dB (or uncheck) to keep natural pauses.</span>
+            </div>
+            <div class="field">
+              <label for="edit-speed">Speed: <span id="val-edit-speed">1.00x</span></label>
+              <input id="edit-speed" type="range" min="0.7" max="1.4" step="0.05" value="1.0" />
+              <span class="hint">Keep 1.00x for authentic cadence; adjust only if your raw recording is too rushed/slow.</span>
+            </div>
+            <div class="field">
+              <label for="edit-pitch">Pitch Shift: <span id="val-edit-pitch">0.0 st</span></label>
+              <input id="edit-pitch" type="range" min="-6" max="6" step="0.5" value="0" />
+              <span class="hint">Keep 0.0 st for your true voice; shift ±1–3 st only for character/tone effects.</span>
+            </div>
+            <div class="field">
+              <label for="edit-highpass-hz">High-Pass Cutoff (Hz)</label>
+              <input id="edit-highpass-hz" type="number" min="20" max="300" value="80" />
+              <span class="hint">80 Hz removes mic/AC rumble; use 100–120 Hz for heavy desk/wind thumps.</span>
+            </div>
+            <div class="field">
+              <label for="edit-output-name">Cleaned File Name</label>
+              <input id="edit-output-name" type="text" value="reference_cleaned" />
+              <span class="hint">Auto-named per raw file so multiple takes stay separate in <code>audio_cleaned/</code>.</span>
+            </div>
+          </div>
+
+          <div class="toggles">
+            <label><input type="checkbox" id="chk-highpass" checked /> High-Pass Filter</label>
+            <label><input type="checkbox" id="chk-lowpass" /> Low-Pass (10 kHz)</label>
+            <label><input type="checkbox" id="chk-denoise" checked /> Noise Reduction</label>
+            <label><input type="checkbox" id="chk-silence" checked /> Remove Silences</label>
+          </div>
+
+          <div class="row">
+            <button id="apply-edit-btn" class="btn primary">Apply Edits &amp; Save to Profile</button>
+            <button id="send-to-learn-btn" class="btn secondary" disabled>Go to Train Profile &rarr;</button>
+          </div>
+
+          <div class="wave-box">
+            <div class="wave-header">
+              <span>Cleaned Waveform</span>
+              <span id="cleaned-stats" class="muted">Not processed yet</span>
+            </div>
+            <canvas id="cleaned-wave-canvas" width="600" height="90"></canvas>
+            <audio id="cleaned-audio-player" controls></audio>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: VOICE GENERATOR -->
+    <section id="tab-generator" class="panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Synthesize Voice Note</h2>
+          <div class="controls-grid">
+            <div class="field">
+              <label for="gen-engine-select">Cloning Engine</label>
+              <select id="gen-engine-select">
+                <option value="xtts-v2">XTTS-v2 (Fast • 17 Languages)</option>
+                <option value="f5-tts">F5-TTS (Best Native Accent)</option>
+                <option value="qwen3-tts">Qwen3-TTS (0.6B • Expressive Zero-Shot)</option>
+              </select>
+              <span class="hint">XTTS-v2 needs Train; F5-TTS &amp; Qwen3-TTS work zero-shot on any profile with samples.</span>
+            </div>
+            <div class="field">
+              <label for="gen-profile-select">Voice Profile</label>
+              <select id="gen-profile-select"></select>
+            </div>
+            <div class="field" id="xtts-lang-field">
+              <label for="gen-language-select">Language</label>
+              <select id="gen-language-select"></select>
+            </div>
+          </div>
+
+          <div id="f5-options-box" class="controls-grid hidden">
+            <div class="field" id="ref-text-field">
+              <label for="gen-ref-text">Reference Audio Transcript (optional)</label>
+              <input id="gen-ref-text" type="text" placeholder="Exact words spoken in your reference sample..." />
+              <span class="hint">Improves pronunciation accuracy for F5-TTS &amp; Qwen3-TTS (blank = auto/x-vector mode).</span>
+            </div>
+            <div class="field" id="nfe-step-field">
+              <label for="gen-nfe-step">Quality Steps (NFE): <span id="val-gen-nfe">24</span></label>
+              <input id="gen-nfe-step" type="range" min="12" max="36" step="4" value="24" />
+              <span class="hint">16 = faster on CPU; 24 = balanced; 32 = highest quality.</span>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="gen-text">Text to Speak</label>
+            <textarea id="gen-text" rows="6" placeholder="Type or paste any script here...">Hey! This is my local voice clone speaking from the Voice Cloning Studio.</textarea>
+            <div class="muted small"><span id="char-count">0</span> characters</div>
+          </div>
+
+          <div class="controls-grid">
+            <div class="field">
+              <label for="gen-speed">Speed: <span id="val-gen-speed">1.00x</span></label>
+              <input id="gen-speed" type="range" min="0.7" max="1.4" step="0.05" value="1.0" />
+              <span class="hint">0.90–0.95x for clear narration/presentations; 1.00–1.10x for casual speech.</span>
+            </div>
+            <div class="field">
+              <label for="gen-temp">Tone Var (Temp): <span id="val-gen-temp">0.70</span></label>
+              <input id="gen-temp" type="range" min="0.1" max="1.0" step="0.05" value="0.7" />
+              <span class="hint">0.35–0.45 hugs your native accent &amp; calm tone; 0.60–0.75 adds natural emotion; &gt;0.80 may drift accent.</span>
+            </div>
+            <div class="field">
+              <label for="gen-rep">Repetition Penalty: <span id="val-gen-rep">5.0</span></label>
+              <input id="gen-rep" type="range" min="1.0" max="10.0" step="0.5" value="5.0" />
+              <span class="hint">Increase to 6.0–7.5 if words stutter/repeat; lower to 3.0–4.0 if speech sounds clipped.</span>
+            </div>
+            <div class="field">
+              <label for="gen-pause">Sentence Pause: <span id="val-gen-pause">0.25s</span></label>
+              <input id="gen-pause" type="range" min="0.0" max="1.0" step="0.05" value="0.25" />
+              <span class="hint">0.15–0.25s for brisk flow; 0.35–0.50s for formal/storytelling pauses.</span>
+            </div>
+            <div class="field">
+              <label for="gen-pitch">Output Pitch: <span id="val-gen-pitch">0.0 st</span></label>
+              <input id="gen-pitch" type="range" min="-6" max="6" step="0.5" value="0" />
+              <span class="hint">Fine-tune depth after cloning: -0.5 to -1.5 st warmer/deeper; 0.0 st exact match.</span>
+            </div>
+            <div class="field">
+              <label for="gen-format">Format</label>
+              <select id="gen-format">
+                <option value="mp3" selected>MP3 only</option>
+                <option value="both">MP3 + WAV</option>
+                <option value="wav">WAV only</option>
+              </select>
+              <span class="hint">MP3 (192k) for WhatsApp/web sharing; WAV for lossless editing.</span>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="gen-filename">Output File Name (optional)</label>
+            <input id="gen-filename" type="text" placeholder="Leave blank for auto-named file with timestamp" />
+            <span class="hint">Preview: <code id="gen-filename-preview">...</code></span>
+          </div>
+
+          <div class="row">
+            <button id="generate-btn" class="btn primary" style="flex:1;">Generate Voice Note</button>
+            <button id="stop-generate-btn" class="btn danger hidden" type="button">Stop</button>
+          </div>
+          <div id="gen-progress-box" class="progress-box hidden">
+            <div class="progress-header">
+              <span id="gen-progress-label">Synthesizing voice note...</span>
+              <span id="gen-progress-timer" class="timer-pill">0.0s</span>
+            </div>
+            <div class="progress-track"><div id="gen-progress-fill" class="progress-fill"></div></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="wave-header">
+            <h2>Generated Results &amp; Comparison</h2>
+            <button id="clear-history-btn" class="btn secondary small hidden">Clear History</button>
+          </div>
+          <div id="gen-result-empty" class="muted">Generate a voice note to preview, compare takes, and download here.</div>
+          <div id="gen-result-box" class="hidden">
+            <div class="result-badge-row">
+              <span id="gen-latest-badge" class="badge ok">Latest Take</span>
+              <span id="gen-result-meta" class="muted"></span>
+            </div>
+            <div id="gen-result-text" class="muted small"></div>
+            <audio id="gen-audio-player" controls></audio>
+            <div id="gen-download-links" class="row"></div>
+          </div>
+          <div id="gen-history-section" class="hidden">
+            <div class="wave-header">
+              <strong class="small">Previous Takes (Compare)</strong>
+            </div>
+            <div id="gen-history-list" class="list-box"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: BATCH & LIBRARY -->
+    <section id="tab-batch" class="panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Batch Script Generator</h2>
+          <p class="muted">Enter one voice note per line to generate multiple clips in one run.</p>
+          <div class="controls-grid">
+            <div class="field">
+              <label for="batch-profile-select">Voice Profile</label>
+              <select id="batch-profile-select"></select>
+            </div>
+            <div class="field">
+              <label for="batch-prefix">File Prefix</label>
+              <input id="batch-prefix" type="text" value="script_clip" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="batch-lines">Lines (one per clip)</label>
+            <textarea id="batch-lines" rows="6" placeholder="Welcome to our product demo.&#10;Let us walk through the key metrics.&#10;Thanks for watching!"></textarea>
+          </div>
+          <div class="row">
+            <button id="batch-run-btn" class="btn primary">Generate Batch</button>
+            <button id="stop-batch-btn" class="btn danger hidden" type="button">Stop</button>
+            <button id="batch-zip-btn" class="btn secondary hidden">Download Batch ZIP</button>
+          </div>
+          <div id="batch-progress-box" class="progress-box hidden">
+            <div class="progress-header">
+              <span id="batch-progress-label">Generating batch...</span>
+              <span id="batch-progress-timer" class="timer-pill">0.0s</span>
+            </div>
+            <div class="progress-track"><div id="batch-progress-fill" class="progress-fill"></div></div>
+          </div>
+          <div id="batch-results" class="list-box"></div>
+        </div>
+
+        <div class="card">
+          <div class="wave-header">
+            <h2>Output Library (<code>outputs/</code>)</h2>
+            <button id="refresh-outputs-btn" class="btn secondary small">Refresh</button>
+          </div>
+          <div id="outputs-list" class="list-box"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
