@@ -11,6 +11,10 @@ audio_raw/
 audio_cleaned/
 voice_profiles/
 outputs/
+video_crops/
+
+# Node / Frontend Dependencies
+frontend/node_modules/
 
 # OS / Editor
 .DS_Store

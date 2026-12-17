@@ -1,4 +1,4 @@
-"""XTTS-v2 voice profile learning and text-to-speech synthesis engine."""
+"""Voice cloning & synthesis engine powered by F5-TTS and Qwen3-TTS."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import librosa
 import numpy as np
@@ -55,9 +56,6 @@ SUPPORTED_LANGUAGES = [
     {"code": "hu", "name": "Hungarian"},
 ]
 
-MODEL_NAME = "tts_models/multilingual/multi-dataset/xtts_v2"
-
-
 def _dir_has_large_weights(path: Path, min_mb: float = 50.0) -> bool:
     """Return True if directory contains completed weight files >= min_mb."""
     if not path.exists():
@@ -69,13 +67,6 @@ def _dir_has_large_weights(path: Path, min_mb: float = 50.0) -> bool:
                 return False
             total += f.stat().st_size
     return (total / (1024 * 1024)) >= min_mb
-
-
-def is_xtts_cached() -> bool:
-    """Validate whether XTTS-v2 weights are already stored locally."""
-    tts_dir = Path(os.environ.get("LOCALAPPDATA", "")) / "tts" / "tts_models--multilingual--multi-dataset--xtts_v2"
-    hf_dir = Path.home() / ".cache" / "huggingface" / "hub" / "models--tts-hub--XTTS-v2"
-    return _dir_has_large_weights(tts_dir, 200.0) or _dir_has_large_weights(hf_dir, 200.0)
 
 
 def is_f5_cached() -> bool:
@@ -90,6 +81,18 @@ def is_qwen3_cached() -> bool:
     """Validate whether Qwen3-TTS 0.6B-Base weights are already stored locally."""
     hf_hub = Path.home() / ".cache" / "huggingface" / "hub"
     return _dir_has_large_weights(hf_hub / "models--Qwen--Qwen3-TTS-12Hz-0.6B-Base", 200.0)
+
+
+def is_qwen3_17b_cached() -> bool:
+    """Validate whether Qwen3-TTS 1.7B-Base weights are already stored locally."""
+    hf_hub = Path.home() / ".cache" / "huggingface" / "hub"
+    return _dir_has_large_weights(hf_hub / "models--Qwen--Qwen3-TTS-12Hz-1.7B-Base", 500.0)
+
+
+def is_qwen3_voicedesign_cached() -> bool:
+    """Validate whether Qwen3-TTS 1.7B-VoiceDesign weights are already stored locally."""
+    hf_hub = Path.home() / ".cache" / "huggingface" / "hub"
+    return _dir_has_large_weights(hf_hub / "models--Qwen--Qwen3-TTS-12Hz-1.7B-VoiceDesign", 500.0)
 
 
 QWEN3_LANG_MAP = {
@@ -131,26 +134,6 @@ def build_output_stem(
     return f"{prof}_{engine_tag}_{settings_tag}_{stamp}"
 
 
-def split_into_chunks(text: str, max_chars: int = 220) -> list[str]:
-    """Split long text on sentence boundaries so XTTS-v2 synthesizes cleanly."""
-    sentences = re.split(r"(?<=[.!?])\s+", text.strip())
-    chunks: list[str] = []
-    current = ""
-    for sent in sentences:
-        sent = sent.strip()
-        if not sent:
-            continue
-        if len(current) + len(sent) + 1 <= max_chars:
-            current = f"{current} {sent}".strip()
-        else:
-            if current:
-                chunks.append(current)
-            current = sent
-    if current:
-        chunks.append(current)
-    return chunks
-
-
 class GenerationCancelledError(Exception):
     """Raised when the user cancels an active TTS synthesis."""
 
@@ -165,16 +148,17 @@ def detect_best_device() -> str:
 
 
 class VoiceCloneEngine:
-    """Thread-safe lazy loader and inference wrapper for XTTS-v2, F5-TTS, and Qwen3-TTS."""
+    """Thread-safe lazy loader and inference wrapper for F5-TTS and Qwen3-TTS."""
 
     def __init__(self) -> None:
         self.device = detect_best_device()
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
-        self._tts = None
-        self._xtts_model = None
         self._f5_model = None
         self._qwen3_model = None
+        self._qwen3_17b_model = None
+        self._qwen3_vd_model = None
+        self._qwen3_prompt_cache: dict[tuple, Any] = {}
         self.stage: str = "Idle"
 
     def request_cancel(self) -> None:
@@ -198,18 +182,24 @@ class VoiceCloneEngine:
 
     def unload_all(self, keep: str | None = None) -> None:
         """Unload models from memory (optionally keeping one active) and free GPU/RAM."""
-        if keep != "xtts":
-            self._tts = None
-            self._xtts_model = None
         if keep != "f5":
             self._f5_model = None
         if keep != "qwen3":
             self._qwen3_model = None
+        if keep != "qwen3-1.7b":
+            self._qwen3_17b_model = None
+        if keep != "qwen3-vd":
+            self._qwen3_vd_model = None
+        if keep is None:
+            self._qwen3_prompt_cache.clear()
         self._clear_device_cache()
 
-    @property
-    def is_loaded(self) -> bool:
-        return self._xtts_model is not None
+    def _qwen3_dtype(self) -> torch.dtype:
+        if self.device == "cuda":
+            return torch.bfloat16
+        if self.device == "xpu":
+            return torch.float16
+        return torch.float32
 
     @property
     def is_f5_loaded(self) -> bool:
@@ -218,6 +208,14 @@ class VoiceCloneEngine:
     @property
     def is_qwen3_loaded(self) -> bool:
         return self._qwen3_model is not None
+
+    @property
+    def is_qwen3_17b_loaded(self) -> bool:
+        return self._qwen3_17b_model is not None
+
+    @property
+    def is_qwen3_vd_loaded(self) -> bool:
+        return self._qwen3_vd_model is not None
 
     def ensure_qwen3_loaded(self):
         """Load Qwen3-TTS 0.6B-Base on first use."""
@@ -234,13 +232,59 @@ class VoiceCloneEngine:
             )
             from qwen_tts import Qwen3TTSModel
 
-            dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
+            dtype = self._qwen3_dtype()
             self._qwen3_model = Qwen3TTSModel.from_pretrained(
                 "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
                 device_map=self.device,
                 dtype=dtype,
             )
             return self._qwen3_model
+
+    def ensure_qwen3_17b_loaded(self):
+        """Load Qwen3-TTS 1.7B-Base on first use."""
+        if self._qwen3_17b_model is not None:
+            return self._qwen3_17b_model
+        with self._lock:
+            if self._qwen3_17b_model is not None:
+                return self._qwen3_17b_model
+            self.unload_all(keep="qwen3-1.7b")
+            self.stage = (
+                "Loading Qwen3-TTS 1.7B Base from local cache..."
+                if is_qwen3_17b_cached()
+                else "Downloading & loading Qwen3-TTS 1.7B Base model..."
+            )
+            from qwen_tts import Qwen3TTSModel
+
+            dtype = self._qwen3_dtype()
+            self._qwen3_17b_model = Qwen3TTSModel.from_pretrained(
+                "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+                device_map=self.device,
+                dtype=dtype,
+            )
+            return self._qwen3_17b_model
+
+    def ensure_qwen3_vd_loaded(self):
+        """Load Qwen3-TTS 1.7B-VoiceDesign on first use."""
+        if self._qwen3_vd_model is not None:
+            return self._qwen3_vd_model
+        with self._lock:
+            if self._qwen3_vd_model is not None:
+                return self._qwen3_vd_model
+            self.unload_all(keep="qwen3-vd")
+            self.stage = (
+                "Loading Qwen3-TTS 1.7B VoiceDesign from local cache..."
+                if is_qwen3_voicedesign_cached()
+                else "Downloading & loading Qwen3-TTS 1.7B VoiceDesign model..."
+            )
+            from qwen_tts import Qwen3TTSModel
+
+            dtype = self._qwen3_dtype()
+            self._qwen3_vd_model = Qwen3TTSModel.from_pretrained(
+                "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+                device_map=self.device,
+                dtype=dtype,
+            )
+            return self._qwen3_vd_model
 
     def ensure_f5_loaded(self):
         """Load F5-TTS on first use."""
@@ -259,157 +303,6 @@ class VoiceCloneEngine:
 
             self._f5_model = F5TTS(model="F5TTS_v1_Base", device=self.device)
             return self._f5_model
-
-    def ensure_loaded(self):
-        """Load XTTS-v2 on first use."""
-        if self._xtts_model is not None:
-            return self._xtts_model
-        with self._lock:
-            if self._xtts_model is not None:
-                return self._xtts_model
-            self.unload_all(keep="xtts")
-            self.stage = "Loading XTTS-v2 model..."
-            os.environ["COQUI_TOS_AGREED"] = "1"
-            from TTS.api import TTS
-
-            self._tts = TTS(MODEL_NAME).to(self.device)
-            self._xtts_model = self._tts.synthesizer.tts_model
-            return self._xtts_model
-
-    def learn_voice_profile(self, sample_paths: list[Path], profile_path: Path) -> dict:
-        """Extract speaker latents from one or more cleaned WAVs and save as a reusable .pt profile."""
-        if not sample_paths:
-            raise ValueError("At least one audio sample is required to train a voice profile.")
-        t0 = time.perf_counter()
-        try:
-            model = self.ensure_loaded()
-            cache_dir = profile_path.parent / ".engine_cache" / "xtts"
-            self.stage = f"Converting {len(sample_paths)} sample(s) to 22.05 kHz WAV..."
-            xtts_wavs = [
-                str(convert_to_engine_wav(p, cache_dir / f"{p.stem}.wav", target_sr=22050))
-                for p in sample_paths
-            ]
-            max_dur = max(30, int(math.ceil(max(sf.info(w).duration for w in xtts_wavs))))
-            self.stage = f"Extracting voice pattern from {len(xtts_wavs)} sample(s) (full length)..."
-            with self._lock:
-                gpt_cond_latent, speaker_embedding = model.get_conditioning_latents(
-                    audio_path=xtts_wavs,
-                    gpt_cond_len=min(60, max_dur),
-                    gpt_cond_chunk_len=6,
-                    max_ref_length=max_dur,
-                )
-        finally:
-            self.stage = "Idle"
-        profile_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "gpt_cond_latent": gpt_cond_latent.cpu(),
-            "speaker_embedding": speaker_embedding.cpu(),
-            "source_samples": [p.name for p in sample_paths],
-            "created_at": datetime.now().isoformat(timespec="seconds"),
-        }
-        torch.save(payload, profile_path)
-        return {
-            "name": profile_path.parent.name,
-            "source_samples": payload["source_samples"],
-            "created_at": payload["created_at"],
-            "elapsed_sec": round(time.perf_counter() - t0, 2),
-        }
-
-    def synthesize(
-        self,
-        text: str,
-        profile_path: Path,
-        output_dir: Path,
-        output_name: str = "",
-        language: str = "en",
-        speed: float = 1.0,
-        temperature: float = 0.7,
-        repetition_penalty: float = 5.0,
-        pause_between_sentences: float = 0.25,
-        pitch_semitones: float = 0.0,
-        output_format: str = "mp3",
-    ) -> dict:
-        """Synthesize text into WAV/MP3 using a saved voice profile."""
-        if not text.strip():
-            raise ValueError("Text cannot be empty.")
-        if not profile_path.exists():
-            raise FileNotFoundError(f"Voice profile not found: {profile_path.name}")
-
-        t0 = time.perf_counter()
-        self.clear_cancel()
-        try:
-            model = self.ensure_loaded()
-            profile = torch.load(profile_path, map_location=self.device, weights_only=True)
-            gpt_latent = profile["gpt_cond_latent"].to(self.device)
-            spk_emb = profile["speaker_embedding"].to(self.device)
-
-            chunks = split_into_chunks(text)
-            sample_rate = 24000
-            gap = np.zeros(int(pause_between_sentences * sample_rate), dtype=np.float32)
-            parts: list[np.ndarray] = []
-
-            with self._lock:
-                for idx, chunk in enumerate(chunks):
-                    if self.is_cancelled():
-                        raise GenerationCancelledError("Generation stopped by user.")
-                    self.stage = f"XTTS-v2 synthesizing chunk {idx + 1}/{len(chunks)}..."
-                    out = model.inference(
-                        text=chunk,
-                        language=language,
-                        gpt_cond_latent=gpt_latent,
-                        speaker_embedding=spk_emb,
-                        temperature=float(temperature),
-                        repetition_penalty=float(repetition_penalty),
-                        top_k=30,
-                        top_p=0.80,
-                        speed=float(speed),
-                        enable_text_splitting=True,
-                    )
-                    wav = np.asarray(out["wav"], dtype=np.float32)
-                    parts.append(wav)
-                    if idx < len(chunks) - 1 and gap.size > 0:
-                        parts.append(gap)
-
-            self.stage = "Encoding output audio..."
-            full_audio = np.concatenate(parts)
-            if abs(pitch_semitones) > 1e-3:
-                full_audio = librosa.effects.pitch_shift(
-                    full_audio, sr=sample_rate, n_steps=float(pitch_semitones)
-                ).astype(np.float32)
-
-            peak = float(np.max(np.abs(full_audio))) if full_audio.size else 0.0
-            if peak > 0:
-                full_audio = (full_audio / peak) * (10.0 ** (-1.0 / 20.0))
-
-            settings_tag = (
-                f"{sanitize_name(language, 'en')}_spd{_fmt_num(speed)}_tmp{_fmt_num(temperature)}"
-                f"_rep{_fmt_num(repetition_penalty, 1)}_pau{_fmt_num(pause_between_sentences)}_p{_fmt_num(pitch_semitones, 1)}"
-            )
-            stem = build_output_stem(output_name, profile_path.parent.name, "xtts", settings_tag)
-            wav_path = output_dir / f"{stem}.wav"
-            mp3_path = output_dir / f"{stem}.mp3"
-
-            save_wav(wav_path, full_audio, sample_rate)
-            files: list[str] = []
-            if output_format in ("both", "mp3"):
-                export_mp3(wav_path, mp3_path)
-                files.append(mp3_path.name)
-            if output_format in ("both", "wav"):
-                files.append(wav_path.name)
-            elif output_format == "mp3" and wav_path.exists():
-                wav_path.unlink()
-        finally:
-            self.stage = "Idle"
-
-        return {
-            "stem": stem,
-            "files": files,
-            "primary_file": files[0],
-            "duration_sec": round(len(full_audio) / sample_rate, 2),
-            "chunks": len(chunks),
-            "elapsed_sec": round(time.perf_counter() - t0, 2),
-            "engine": "xtts-v2",
-        }
 
     def synthesize_f5(
         self,
@@ -446,7 +339,7 @@ class VoiceCloneEngine:
                 else f"F5-TTS transcribing reference & synthesizing (NFE {nfe_step})..."
             )
 
-            with self._lock:
+            with self._lock, torch.inference_mode():
                 wav, sr, _ = f5.infer(
                     ref_file=str(ref_wav),
                     ref_text=ref_text.strip(),
@@ -501,6 +394,66 @@ class VoiceCloneEngine:
             "engine": "f5-tts",
         }
 
+    def _finalize_qwen3_audio(
+        self,
+        raw_wav,
+        sr: int,
+        output_dir: Path,
+        output_name: str,
+        profile_name: str,
+        engine_tag: str,
+        engine_name: str,
+        language: str,
+        speed: float,
+        temperature: float,
+        repetition_penalty: float,
+        pause_between_sentences: float,
+        pitch_semitones: float,
+        output_format: str,
+        t0: float,
+    ) -> dict:
+        self.stage = "Encoding output audio..."
+        full_audio = np.asarray(raw_wav, dtype=np.float32).squeeze()
+        sample_rate = int(sr)
+        if abs(speed - 1.0) > 1e-3:
+            full_audio = librosa.effects.time_stretch(full_audio, rate=float(speed)).astype(np.float32)
+        if abs(pitch_semitones) > 1e-3:
+            full_audio = librosa.effects.pitch_shift(
+                full_audio, sr=sample_rate, n_steps=float(pitch_semitones)
+            ).astype(np.float32)
+
+        peak = float(np.max(np.abs(full_audio))) if full_audio.size else 0.0
+        if peak > 0:
+            full_audio = (full_audio / peak) * (10.0 ** (-1.0 / 20.0))
+
+        settings_tag = (
+            f"{sanitize_name(language, 'en')}_spd{_fmt_num(speed)}_tmp{_fmt_num(temperature)}"
+            f"_rep{_fmt_num(repetition_penalty, 1)}_pau{_fmt_num(pause_between_sentences)}_p{_fmt_num(pitch_semitones, 1)}"
+        )
+        stem = build_output_stem(output_name, profile_name, engine_tag, settings_tag)
+        wav_path = output_dir / f"{stem}.wav"
+        mp3_path = output_dir / f"{stem}.mp3"
+
+        save_wav(wav_path, full_audio, sample_rate)
+        files: list[str] = []
+        if output_format in ("both", "mp3"):
+            export_mp3(wav_path, mp3_path)
+            files.append(mp3_path.name)
+        if output_format in ("both", "wav"):
+            files.append(wav_path.name)
+        elif output_format == "mp3" and wav_path.exists():
+            wav_path.unlink()
+
+        return {
+            "stem": stem,
+            "files": files,
+            "primary_file": files[0],
+            "duration_sec": round(len(full_audio) / sample_rate, 2),
+            "chunks": 1,
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+            "engine": engine_name,
+        }
+
     def synthesize_qwen3(
         self,
         text: str,
@@ -515,8 +468,9 @@ class VoiceCloneEngine:
         pause_between_sentences: float = 0.25,
         pitch_semitones: float = 0.0,
         output_format: str = "mp3",
+        model_size: str = "0.6b",
     ) -> dict:
-        """Synthesize text using Qwen3-TTS 0.6B-Base zero-shot voice cloning."""
+        """Synthesize text using Qwen3-TTS (0.6B or 1.7B Base) zero-shot voice cloning."""
         if not text.strip():
             raise ValueError("Text cannot be empty.")
         if not sample_paths:
@@ -524,72 +478,115 @@ class VoiceCloneEngine:
                 "Qwen3-TTS needs at least one cleaned WAV sample inside this profile's samples/ folder."
             )
 
+        is_17b = model_size == "1.7b"
         t0 = time.perf_counter()
         self.clear_cancel()
         try:
-            qwen3 = self.ensure_qwen3_loaded()
+            qwen3 = self.ensure_qwen3_17b_loaded() if is_17b else self.ensure_qwen3_loaded()
             src_sample = sample_paths[0]
             cache_dir = src_sample.parent.parent / ".engine_cache" / "qwen3"
             self.stage = f"Converting {src_sample.name} to 24 kHz WAV..."
             ref_wav = convert_to_engine_wav(src_sample, cache_dir / f"{src_sample.stem}_24k.wav", target_sr=24000)
             clean_ref_text = ref_text.strip()
             qwen_lang = QWEN3_LANG_MAP.get(language.lower(), "Auto")
-            self.stage = "Qwen3-TTS synthesizing speech..."
+            prompt_key = (model_size, str(ref_wav), ref_wav.stat().st_mtime_ns, clean_ref_text)
 
-            with self._lock:
+            with self._lock, torch.inference_mode():
+                cached_prompt = self._qwen3_prompt_cache.get(prompt_key)
+                if cached_prompt is None:
+                    self.stage = "Encoding Qwen3-TTS voice clone prompt..."
+                    cached_prompt = qwen3.create_voice_clone_prompt(
+                        ref_audio=str(ref_wav),
+                        ref_text=clean_ref_text or None,
+                        x_vector_only_mode=not bool(clean_ref_text),
+                    )
+                    self._qwen3_prompt_cache[prompt_key] = cached_prompt
+                self.stage = "Qwen3-TTS 1.7B synthesizing speech..." if is_17b else "Qwen3-TTS synthesizing speech..."
                 wavs, sr = qwen3.generate_voice_clone(
                     text=text.strip(),
                     language=qwen_lang,
-                    ref_audio=str(ref_wav),
-                    ref_text=clean_ref_text or None,
-                    x_vector_only_mode=not bool(clean_ref_text),
+                    voice_clone_prompt=cached_prompt,
                     temperature=max(0.1, float(temperature)),
                     repetition_penalty=max(1.0, float(repetition_penalty)),
                 )
 
             if self.is_cancelled():
                 raise GenerationCancelledError("Generation stopped by user.")
-            self.stage = "Encoding output audio..."
-            full_audio = np.asarray(wavs[0], dtype=np.float32).squeeze()
-            sample_rate = int(sr)
-            if abs(speed - 1.0) > 1e-3:
-                full_audio = librosa.effects.time_stretch(full_audio, rate=float(speed)).astype(np.float32)
-            if abs(pitch_semitones) > 1e-3:
-                full_audio = librosa.effects.pitch_shift(
-                    full_audio, sr=sample_rate, n_steps=float(pitch_semitones)
-                ).astype(np.float32)
-
-            peak = float(np.max(np.abs(full_audio))) if full_audio.size else 0.0
-            if peak > 0:
-                full_audio = (full_audio / peak) * (10.0 ** (-1.0 / 20.0))
-
-            settings_tag = (
-                f"{sanitize_name(language, 'en')}_spd{_fmt_num(speed)}_tmp{_fmt_num(temperature)}"
-                f"_rep{_fmt_num(repetition_penalty, 1)}_pau{_fmt_num(pause_between_sentences)}_p{_fmt_num(pitch_semitones, 1)}"
-            )
             profile_name = src_sample.parent.parent.name if src_sample.parent.name == "samples" else "voice"
-            stem = build_output_stem(output_name, profile_name, "qwen3", settings_tag)
-            wav_path = output_dir / f"{stem}.wav"
-            mp3_path = output_dir / f"{stem}.mp3"
-
-            save_wav(wav_path, full_audio, sample_rate)
-            files: list[str] = []
-            if output_format in ("both", "mp3"):
-                export_mp3(wav_path, mp3_path)
-                files.append(mp3_path.name)
-            if output_format in ("both", "wav"):
-                files.append(wav_path.name)
-            elif output_format == "mp3" and wav_path.exists():
-                wav_path.unlink()
+            return self._finalize_qwen3_audio(
+                wavs[0],
+                sr,
+                output_dir=output_dir,
+                output_name=output_name,
+                profile_name=profile_name,
+                engine_tag="qwen3_17b" if is_17b else "qwen3",
+                engine_name="qwen3-tts-1.7b" if is_17b else "qwen3-tts",
+                language=language,
+                speed=speed,
+                temperature=temperature,
+                repetition_penalty=repetition_penalty,
+                pause_between_sentences=pause_between_sentences,
+                pitch_semitones=pitch_semitones,
+                output_format=output_format,
+                t0=t0,
+            )
         finally:
             self.stage = "Idle"
 
-        return {
-            "stem": stem,
-            "files": files,
-            "primary_file": files[0],
-            "duration_sec": round(len(full_audio) / sample_rate, 2),
-            "chunks": 1,
-            "elapsed_sec": round(time.perf_counter() - t0, 2),
-            "engine": "qwen3-tts",
-        }
+    def synthesize_qwen3_voicedesign(
+        self,
+        text: str,
+        instruct: str,
+        output_dir: Path,
+        language: str = "en",
+        output_name: str = "",
+        speed: float = 1.0,
+        temperature: float = 0.7,
+        repetition_penalty: float = 5.0,
+        pause_between_sentences: float = 0.25,
+        pitch_semitones: float = 0.0,
+        output_format: str = "mp3",
+    ) -> dict:
+        """Synthesize speech from a natural-language voice description using Qwen3-TTS 1.7B VoiceDesign."""
+        if not text.strip():
+            raise ValueError("Text cannot be empty.")
+        if not instruct.strip():
+            raise ValueError("Voice description (instruct) is required for VoiceDesign.")
+
+        t0 = time.perf_counter()
+        self.clear_cancel()
+        try:
+            qwen3_vd = self.ensure_qwen3_vd_loaded()
+            qwen_lang = QWEN3_LANG_MAP.get(language.lower(), "Auto")
+            self.stage = "Qwen3-TTS VoiceDesign synthesizing speech..."
+
+            with self._lock, torch.inference_mode():
+                wavs, sr = qwen3_vd.generate_voice_design(
+                    text=text.strip(),
+                    instruct=instruct.strip(),
+                    language=qwen_lang,
+                    temperature=max(0.1, float(temperature)),
+                    repetition_penalty=max(1.0, float(repetition_penalty)),
+                )
+
+            if self.is_cancelled():
+                raise GenerationCancelledError("Generation stopped by user.")
+            return self._finalize_qwen3_audio(
+                wavs[0],
+                sr,
+                output_dir=output_dir,
+                output_name=output_name,
+                profile_name="voicedesign",
+                engine_tag="qwen3_vd",
+                engine_name="qwen3-voicedesign",
+                language=language,
+                speed=speed,
+                temperature=temperature,
+                repetition_penalty=repetition_penalty,
+                pause_between_sentences=pause_between_sentences,
+                pitch_semitones=pitch_semitones,
+                output_format=output_format,
+                t0=t0,
+            )
+        finally:
+            self.stage = "Idle"

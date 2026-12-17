@@ -1,7 +1,8 @@
-"""Local Voice Cloning Studio — FastAPI application server."""
+"""SonicLab Studio — FastAPI application server."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -19,20 +20,26 @@ from pydantic import BaseModel, Field
 
 from core.audio_engine import (
     SUPPORTED_AUDIO_EXTS,
+    SUPPORTED_VIDEO_EXTS,
     AudioEditOptions,
     audio_stats,
     compute_waveform_peaks,
+    crop_video,
     edit_audio,
+    extract_audio_from_video,
     load_audio,
     save_wav,
+    separate_speakers,
 )
+from core.model_manager import ModelManager
 from core.voice_engine import (
     GenerationCancelledError,
     SUPPORTED_LANGUAGES,
     VoiceCloneEngine,
     is_f5_cached,
+    is_qwen3_17b_cached,
     is_qwen3_cached,
-    is_xtts_cached,
+    is_qwen3_voicedesign_cached,
     sanitize_name,
 )
 
@@ -41,19 +48,23 @@ RAW_DIR = BASE_DIR / "audio_raw"
 CLEANED_DIR = BASE_DIR / "audio_cleaned"
 PROFILES_DIR = BASE_DIR / "voice_profiles"
 OUTPUTS_DIR = BASE_DIR / "outputs"
-STATIC_DIR = BASE_DIR / "static"
+VIDEO_CROPS_DIR = BASE_DIR / "video_crops"
+FRONTEND_DIST_DIR = BASE_DIR / "frontend" / "dist"
 
-for d in (RAW_DIR, CLEANED_DIR, PROFILES_DIR, OUTPUTS_DIR, STATIC_DIR):
+for d in (RAW_DIR, CLEANED_DIR, PROFILES_DIR, OUTPUTS_DIR, VIDEO_CROPS_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="Voice Cloning Studio", version="1.0.0")
+app = FastAPI(title="SonicLab Studio", version="1.0.0")
 engine = VoiceCloneEngine()
+model_manager = ModelManager(engine)
 
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+if (FRONTEND_DIST_DIR / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST_DIR / "assets")), name="frontend_assets")
 app.mount("/media/raw", StaticFiles(directory=str(RAW_DIR)), name="raw_media")
 app.mount("/media/cleaned", StaticFiles(directory=str(CLEANED_DIR)), name="cleaned_media")
 app.mount("/media/profiles", StaticFiles(directory=str(PROFILES_DIR)), name="profiles_media")
 app.mount("/media/outputs", StaticFiles(directory=str(OUTPUTS_DIR)), name="outputs_media")
+app.mount("/media/videos", StaticFiles(directory=str(VIDEO_CROPS_DIR)), name="videos_media")
 
 
 def _safe_path(directory: Path, filename: str) -> Path:
@@ -104,6 +115,15 @@ class EditAudioRequest(BaseModel):
     target_peak_dbfs: float = Field(-1.0, ge=-12.0, le=-0.1)
 
 
+class CropAudioRequest(BaseModel):
+    filename: str
+    start_sec: float = Field(0.0, ge=0.0)
+    end_sec: float | None = None
+    output_name: str = ""
+    profile_name: str = ""
+    save_to_profile: bool = True
+
+
 class CreateProfileRequest(BaseModel):
     profile_name: str
     cleaned_filenames: list[str] = []
@@ -119,16 +139,12 @@ class RenameProfileRequest(BaseModel):
     new_name: str
 
 
-class TrainProfileRequest(BaseModel):
-    force: bool = False
-    sample_names: list[str] | None = None
-
-
 class SynthesizeRequest(BaseModel):
     text: str
-    profile_name: str
-    engine: str = "xtts-v2"
+    profile_name: str = ""
+    engine: str = "f5-tts"
     ref_text: str = ""
+    voice_instruct: str = ""
     nfe_step: int = Field(24, ge=8, le=64)
     cfg_strength: float = Field(2.0, ge=0.5, le=5.0)
     output_name: str = ""
@@ -144,6 +160,7 @@ class SynthesizeRequest(BaseModel):
 class BatchSynthesizeRequest(BaseModel):
     lines: list[str]
     profile_name: str
+    engine: str = "f5-tts"
     prefix: str = "batch_note"
     language: str = "en"
     speed: float = Field(1.0, ge=0.6, le=1.5)
@@ -152,21 +169,35 @@ class BatchSynthesizeRequest(BaseModel):
     output_format: str = "mp3"
 
 
+class ModelDownloadRequest(BaseModel):
+    model_ids: list[str]
+
+
+class ModelCancelRequest(BaseModel):
+    model_id: str
+
+
 @app.get("/")
+@app.get("/models")
 def serve_index() -> FileResponse:
-    return FileResponse(str(STATIC_DIR / "index.html"))
+    dist_index = FRONTEND_DIST_DIR / "index.html"
+    if not dist_index.exists():
+        raise HTTPException(status_code=503, detail="Frontend not built. Run 'npm run build' in frontend/.")
+    return FileResponse(str(dist_index), headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/status")
 def get_status() -> dict:
     return {
         "device": engine.device,
-        "model_loaded": engine.is_loaded,
         "f5_loaded": engine.is_f5_loaded,
         "qwen3_loaded": engine.is_qwen3_loaded,
-        "xtts_cached": is_xtts_cached(),
+        "qwen3_17b_loaded": engine.is_qwen3_17b_loaded,
+        "qwen3_vd_loaded": engine.is_qwen3_vd_loaded,
         "f5_cached": is_f5_cached(),
         "qwen3_cached": is_qwen3_cached(),
+        "qwen3_17b_cached": is_qwen3_17b_cached(),
+        "qwen3_vd_cached": is_qwen3_voicedesign_cached(),
         "stage": engine.stage,
         "languages": SUPPORTED_LANGUAGES,
         "counts": {
@@ -176,6 +207,72 @@ def get_status() -> dict:
             "outputs": len(_list_files(OUTPUTS_DIR, {".wav", ".mp3"})),
         },
     }
+
+
+@app.get("/api/models")
+def list_ai_models() -> dict:
+    models = model_manager.list_models()
+    return {
+        "device": engine.device,
+        "total_disk_bytes": sum(m["disk_bytes"] for m in models),
+        "models": models,
+    }
+
+
+@app.get("/api/models/stream")
+async def stream_ai_models() -> StreamingResponse:
+    async def event_gen():
+        while True:
+            models = model_manager.list_models()
+            payload = {
+                "device": engine.device,
+                "total_disk_bytes": sum(m["disk_bytes"] for m in models),
+                "models": models,
+            }
+            yield f"data: {json.dumps(payload)}\n\n"
+            if not any(m["download"]["status"] == "downloading" for m in models):
+                break
+            await asyncio.sleep(0.35)
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+
+@app.post("/api/models/download")
+def download_ai_models(req: ModelDownloadRequest) -> dict:
+    if not req.model_ids:
+        raise HTTPException(status_code=400, detail="Select at least one model to download.")
+    try:
+        started = model_manager.start_download(req.model_ids)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"started": started, "models": model_manager.list_models()}
+
+
+@app.post("/api/models/download/cancel")
+def cancel_ai_model_download(req: ModelCancelRequest) -> dict:
+    try:
+        cancelled = model_manager.cancel_download(req.model_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"cancelled": cancelled}
+
+
+@app.post("/api/models/{model_id}/load")
+def load_ai_model(model_id: str) -> dict:
+    try:
+        return model_manager.load_model(model_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/models/{model_id}")
+def delete_ai_model(model_id: str) -> dict:
+    try:
+        return model_manager.delete_model(model_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/models/unload")
@@ -205,17 +302,161 @@ async def upload_raw_audio(file: UploadFile = File(...), profile_name: str = For
     return {"filename": dest.name, "size_kb": round(len(content) / 1024, 1), "profile_name": prof_prefix}
 
 
+@app.post("/api/video/extract")
+async def extract_video_audio(
+    file: UploadFile = File(...),
+    profile_name: str = Form(""),
+    output_format: str = Form("wav"),
+    start_sec: float = Form(0.0),
+    end_sec: str = Form(""),
+    sample_rate: int = Form(24000),
+    add_to_profile: bool = Form(False),
+    separate_speakers_flag: bool = Form(False),
+    num_speakers: int = Form(0),
+) -> dict:
+    original = Path(file.filename or "video.mp4")
+    v_ext = original.suffix.lower() if original.suffix.lower() in SUPPORTED_VIDEO_EXTS else ".mp4"
+    fmt = "mp3" if output_format.lower() == "mp3" else "wav"
+    stem = sanitize_name(original.stem, f"video_{datetime.now().strftime('%d_%b_%Y_%I_%M_%p')}")
+    prof_prefix = sanitize_name(profile_name, "") if profile_name else ""
+    if prof_prefix and not stem.lower().startswith(f"{prof_prefix.lower()}__"):
+        stem = f"{prof_prefix}__{stem}"
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded video file is empty.")
+
+    tmp_video = RAW_DIR / f"_tmp_{datetime.now().strftime('%Y%m%d%H%M%S%f')}{v_ext}"
+    dest_audio = _safe_path(RAW_DIR, f"{stem}.{fmt}")
+    if dest_audio.exists():
+        idx = 2
+        while (_safe_path(RAW_DIR, f"{stem}_{idx}.{fmt}")).exists():
+            idx += 1
+        dest_audio = _safe_path(RAW_DIR, f"{stem}_{idx}.{fmt}")
+
+    end_val = float(end_sec) if end_sec.strip() else None
+    try:
+        tmp_video.write_bytes(content)
+        info = extract_audio_from_video(
+            tmp_video,
+            dest_audio,
+            start_sec=max(0.0, float(start_sec)),
+            end_sec=end_val,
+            audio_format=fmt,
+            sample_rate=sample_rate if sample_rate in (16000, 22050, 24000, 44100, 48000) else 24000,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        if tmp_video.exists():
+            tmp_video.unlink()
+
+    added_to_profile = None
+    if add_to_profile and prof_prefix:
+        p_dir = _profile_dir(prof_prefix)
+        if p_dir.exists():
+            samples_dir = p_dir / "samples"
+            samples_dir.mkdir(parents=True, exist_ok=True)
+            copied_name = _copy_sample_unique(dest_audio, samples_dir)
+            added_to_profile = {"profile": p_dir.name, "sample": copied_name}
+
+    speakers_list: list[dict] = []
+    if separate_speakers_flag:
+        sr_val = sample_rate if sample_rate in (16000, 22050, 24000, 44100, 48000) else 24000
+        speakers_list = separate_speakers(
+            dest_audio,
+            RAW_DIR,
+            base_stem=dest_audio.stem,
+            num_speakers=num_speakers if num_speakers >= 1 else None,
+            target_sr=sr_val,
+        )
+        for sp in speakers_list:
+            sp["url"] = f"/media/raw/{sp['filename']}"
+
+    return {
+        **info,
+        "url": f"/media/raw/{dest_audio.name}",
+        "profile_name": prof_prefix,
+        "added_to_profile": added_to_profile,
+        "speakers": speakers_list,
+    }
+
+
+@app.post("/api/video/crop")
+async def crop_video_endpoint(
+    file: UploadFile = File(...),
+    start_sec: float = Form(0.0),
+    end_sec: str = Form(""),
+) -> dict:
+    original = Path(file.filename or "video.mp4")
+    v_ext = original.suffix.lower() if original.suffix.lower() in SUPPORTED_VIDEO_EXTS else ".mp4"
+    stem = sanitize_name(original.stem, f"video_{datetime.now().strftime('%d_%b_%Y_%I_%M_%p')}")
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded video file is empty.")
+
+    tmp_video = VIDEO_CROPS_DIR / f"_tmp_{datetime.now().strftime('%Y%m%d%H%M%S%f')}{v_ext}"
+    dest_video = _safe_path(VIDEO_CROPS_DIR, f"{stem}_cropped{v_ext}")
+    if dest_video.exists():
+        idx = 2
+        while (_safe_path(VIDEO_CROPS_DIR, f"{stem}_cropped_{idx}{v_ext}")).exists():
+            idx += 1
+        dest_video = _safe_path(VIDEO_CROPS_DIR, f"{stem}_cropped_{idx}{v_ext}")
+
+    end_val = float(end_sec) if end_sec.strip() else None
+    try:
+        tmp_video.write_bytes(content)
+        info = crop_video(
+            tmp_video,
+            dest_video,
+            start_sec=max(0.0, float(start_sec)),
+            end_sec=end_val,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        if tmp_video.exists():
+            tmp_video.unlink()
+
+    return {
+        **info,
+        "url": f"/media/videos/{dest_video.name}",
+    }
+
+
 @app.get("/api/audio/inspect/{filename}")
 def inspect_raw_audio(filename: str) -> dict:
     path = _safe_path(RAW_DIR, filename)
     if not path.exists():
         raise HTTPException(status_code=404, detail="Raw audio file not found.")
+    st = path.stat()
+    cache_dir = RAW_DIR / ".inspect_cache"
+    cache_file = cache_dir / f"{path.name}.{st.st_mtime_ns}.{st.st_size}.json"
+    if cache_file.exists():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            return {
+                "filename": path.name,
+                "url": f"/media/raw/{path.name}",
+                "stats": cached["stats"],
+                "peaks": cached["peaks"],
+            }
+        except Exception:
+            pass
+
     audio, sr = load_audio(path, target_sr=22050)
+    stats = audio_stats(audio, sr)
+    peaks = compute_waveform_peaks(audio)
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps({"stats": stats, "peaks": peaks}), encoding="utf-8")
+    except Exception:
+        pass
     return {
         "filename": path.name,
         "url": f"/media/raw/{path.name}",
-        "stats": audio_stats(audio, sr),
-        "peaks": compute_waveform_peaks(audio),
+        "stats": stats,
+        "peaks": peaks,
     }
 
 
@@ -224,12 +465,24 @@ def delete_raw_audio(filename: str) -> dict:
     path = _safe_path(RAW_DIR, filename)
     if path.exists():
         path.unlink()
+    cache_dir = RAW_DIR / ".inspect_cache"
+    if cache_dir.exists():
+        for cf in cache_dir.glob(f"{path.name}.*.json"):
+            cf.unlink(missing_ok=True)
     return {"deleted": filename}
 
 
 @app.get("/api/audio/cleaned")
 def list_cleaned_audio() -> list[dict]:
     return _list_files(CLEANED_DIR, {".wav"})
+
+
+@app.delete("/api/audio/cleaned/{filename}")
+def delete_cleaned_audio(filename: str) -> dict:
+    path = _safe_path(CLEANED_DIR, filename)
+    if path.exists():
+        path.unlink()
+    return {"deleted": filename}
 
 
 @app.post("/api/audio/edit")
@@ -282,6 +535,56 @@ def process_audio_edit(req: EditAudioRequest) -> dict:
         "url": f"/media/cleaned/{out_path.name}",
         "stats": audio_stats(cleaned, sr),
         "peaks": compute_waveform_peaks(cleaned),
+        "added_to_profile": added_to_profile,
+    }
+
+
+@app.post("/api/audio/crop")
+def crop_audio_endpoint(req: CropAudioRequest) -> dict:
+    """Fast lossless-pipeline crop of a raw audio file without denoise/silence removal."""
+    raw_path = _safe_path(RAW_DIR, req.filename)
+    if not raw_path.exists():
+        raise HTTPException(status_code=404, detail="Raw audio file not found.")
+
+    raw_audio, raw_sr = load_audio(raw_path, target_sr=24000)
+    opts = AudioEditOptions(
+        start_sec=req.start_sec,
+        end_sec=req.end_sec,
+        apply_highpass=False,
+        apply_lowpass=False,
+        apply_denoise=False,
+        remove_silence=False,
+        speed_factor=1.0,
+        pitch_semitones=0.0,
+        fade_in_ms=5,
+        fade_out_ms=5,
+        target_sr=24000,
+        target_peak_dbfs=-1.0,
+    )
+    try:
+        cropped, sr = edit_audio(raw_audio, raw_sr, opts)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    default_stem = f"{raw_path.stem}_cropped"
+    out_stem = sanitize_name(req.output_name, default_stem)
+    out_path = _safe_path(CLEANED_DIR, f"{out_stem}.wav")
+    save_wav(out_path, cropped, sr)
+
+    added_to_profile = None
+    if req.save_to_profile and req.profile_name.strip():
+        p_dir = _profile_dir(req.profile_name)
+        if p_dir.exists():
+            samples_dir = p_dir / "samples"
+            samples_dir.mkdir(parents=True, exist_ok=True)
+            copied_name = _copy_sample_unique(out_path, samples_dir)
+            added_to_profile = {"profile": p_dir.name, "sample": copied_name}
+
+    return {
+        "filename": out_path.name,
+        "url": f"/media/cleaned/{out_path.name}",
+        "stats": audio_stats(cropped, sr),
+        "peaks": compute_waveform_peaks(cropped),
         "added_to_profile": added_to_profile,
     }
 
@@ -371,21 +674,12 @@ def _profile_info(p_dir: Path) -> dict:
             }
         )
 
-    pt_exists = (p_dir / "profile.pt").exists()
-    trained_sigs = meta.get("trained_samples", [])
-    up_to_date = pt_exists and (
-        (bool(current_sigs) and current_sigs == trained_sigs)
-        or (not current_sigs and bool(meta.get("legacy")))
-    )
     return {
         "name": p_dir.name,
-        "trained": pt_exists,
-        "up_to_date": up_to_date,
+        "ready": len(current_samples) > 0,
         "sample_count": len(current_samples),
         "samples": current_samples,
         "created_at": meta.get("created_at", ""),
-        "trained_at": meta.get("trained_at", ""),
-        "legacy": bool(meta.get("legacy")) and not current_sigs,
     }
 
 
@@ -465,35 +759,6 @@ def delete_profile_sample(name: str, sample_name: str) -> dict:
     return {"deleted": sample_name, "profile": _profile_info(p_dir)}
 
 
-@app.post("/api/profiles/{name}/train")
-def train_profile(name: str, req: TrainProfileRequest) -> dict:
-    p_dir = _profile_dir(name)
-    if not p_dir.exists():
-        raise HTTPException(status_code=404, detail="Profile not found.")
-    info = _profile_info(p_dir)
-    all_samples = _list_profile_samples(p_dir / "samples")
-    if req.sample_names is not None:
-        selected_set = set(req.sample_names)
-        sample_paths = [p for p in all_samples if p.name in selected_set]
-    else:
-        sample_paths = all_samples
-
-    if not sample_paths:
-        raise HTTPException(status_code=400, detail="Select at least one voice sample before training.")
-
-    selected_sigs = [{"name": p.name, "sha256": _file_sha256(p)} for p in sample_paths]
-    meta = _read_profile_meta(p_dir)
-    if (p_dir / "profile.pt").exists() and selected_sigs == meta.get("trained_samples", []) and not req.force:
-        return {"skipped": True, "reason": "Already trained with all selected samples.", "profile": info}
-
-    res = engine.learn_voice_profile(sample_paths, p_dir / "profile.pt")
-    meta["trained_at"] = res["created_at"]
-    meta["trained_samples"] = selected_sigs
-    meta.pop("legacy", None)
-    _write_profile_meta(p_dir, meta)
-    return {"skipped": False, "elapsed_sec": res["elapsed_sec"], "profile": _profile_info(p_dir)}
-
-
 @app.post("/api/profiles/{name}/rename")
 def rename_profile(name: str, req: RenameProfileRequest) -> dict:
     old_dir = _profile_dir(name)
@@ -522,30 +787,12 @@ def delete_profile(name: str) -> dict:
 @app.post("/api/tts/generate")
 def generate_tts(req: SynthesizeRequest) -> dict:
     _migrate_legacy_profiles()
-    p_dir = _profile_dir(req.profile_name)
-    profile_path = p_dir / "profile.pt"
     try:
-        if req.engine == "f5-tts":
-            sample_paths = _list_profile_samples(p_dir / "samples")
-            res = engine.synthesize_f5(
+        if req.engine == "qwen3-voicedesign":
+            res = engine.synthesize_qwen3_voicedesign(
                 text=req.text,
-                sample_paths=sample_paths,
+                instruct=req.voice_instruct,
                 output_dir=OUTPUTS_DIR,
-                ref_text=req.ref_text,
-                output_name=req.output_name,
-                speed=req.speed,
-                nfe_step=req.nfe_step,
-                cfg_strength=req.cfg_strength,
-                pitch_semitones=req.pitch_semitones,
-                output_format=req.output_format,
-            )
-        elif req.engine == "qwen3-tts":
-            sample_paths = _list_profile_samples(p_dir / "samples")
-            res = engine.synthesize_qwen3(
-                text=req.text,
-                sample_paths=sample_paths,
-                output_dir=OUTPUTS_DIR,
-                ref_text=req.ref_text,
                 language=req.language,
                 output_name=req.output_name,
                 speed=req.speed,
@@ -556,19 +803,44 @@ def generate_tts(req: SynthesizeRequest) -> dict:
                 output_format=req.output_format,
             )
         else:
-            res = engine.synthesize(
-                text=req.text,
-                profile_path=profile_path,
-                output_dir=OUTPUTS_DIR,
-                output_name=req.output_name,
-                language=req.language,
-                speed=req.speed,
-                temperature=req.temperature,
-                repetition_penalty=req.repetition_penalty,
-                pause_between_sentences=req.pause_between_sentences,
-                pitch_semitones=req.pitch_semitones,
-                output_format=req.output_format,
-            )
+            p_dir = _profile_dir(req.profile_name)
+            profile_path = p_dir / "profile.pt"
+            if req.engine == "f5-tts":
+                sample_paths = _list_profile_samples(p_dir / "samples")
+                res = engine.synthesize_f5(
+                    text=req.text,
+                    sample_paths=sample_paths,
+                    output_dir=OUTPUTS_DIR,
+                    ref_text=req.ref_text,
+                    output_name=req.output_name,
+                    speed=req.speed,
+                    nfe_step=req.nfe_step,
+                    cfg_strength=req.cfg_strength,
+                    pitch_semitones=req.pitch_semitones,
+                    output_format=req.output_format,
+                )
+            elif req.engine in ("qwen3-tts", "qwen3-tts-1.7b"):
+                sample_paths = _list_profile_samples(p_dir / "samples")
+                res = engine.synthesize_qwen3(
+                    text=req.text,
+                    sample_paths=sample_paths,
+                    output_dir=OUTPUTS_DIR,
+                    ref_text=req.ref_text,
+                    language=req.language,
+                    output_name=req.output_name,
+                    speed=req.speed,
+                    temperature=req.temperature,
+                    repetition_penalty=req.repetition_penalty,
+                    pause_between_sentences=req.pause_between_sentences,
+                    pitch_semitones=req.pitch_semitones,
+                    output_format=req.output_format,
+                    model_size="1.7b" if req.engine == "qwen3-tts-1.7b" else "0.6b",
+                )
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unsupported engine '{req.engine}'. Choose f5-tts, qwen3-tts, qwen3-tts-1.7b, or qwen3-voicedesign.",
+                )
     except GenerationCancelledError as exc:
         raise HTTPException(status_code=499, detail=str(exc)) from exc
     except (ValueError, FileNotFoundError) as exc:
@@ -592,11 +864,12 @@ def generate_tts_batch(req: BatchSynthesizeRequest) -> dict:
     if not lines:
         raise HTTPException(status_code=400, detail="Provide at least one non-empty line.")
     _migrate_legacy_profiles()
-    profile_path = _profile_dir(req.profile_name) / "profile.pt"
-    if not profile_path.exists():
+    p_dir = _profile_dir(req.profile_name)
+    sample_paths = _list_profile_samples(p_dir / "samples")
+    if not sample_paths:
         raise HTTPException(
             status_code=400,
-            detail=f"Profile '{req.profile_name}' is not XTTS-trained yet. Train it in Tab 1 first.",
+            detail=f"Profile '{req.profile_name}' has no voice samples yet. Add samples first.",
         )
     prefix = sanitize_name(req.prefix, "batch")
 
@@ -606,17 +879,28 @@ def generate_tts_batch(req: BatchSynthesizeRequest) -> dict:
         if engine.is_cancelled():
             break
         try:
-            res = engine.synthesize(
-                text=line,
-                profile_path=profile_path,
-                output_dir=OUTPUTS_DIR,
-                output_name=f"{prefix}_{idx:02d}",
-                language=req.language,
-                speed=req.speed,
-                temperature=req.temperature,
-                repetition_penalty=req.repetition_penalty,
-                output_format=req.output_format,
-            )
+            if req.engine in ("qwen3-tts", "qwen3-tts-1.7b"):
+                res = engine.synthesize_qwen3(
+                    text=line,
+                    sample_paths=sample_paths,
+                    output_dir=OUTPUTS_DIR,
+                    language=req.language,
+                    output_name=f"{prefix}_{idx:02d}",
+                    speed=req.speed,
+                    temperature=req.temperature,
+                    repetition_penalty=req.repetition_penalty,
+                    output_format=req.output_format,
+                    model_size="1.7b" if req.engine == "qwen3-tts-1.7b" else "0.6b",
+                )
+            else:
+                res = engine.synthesize_f5(
+                    text=line,
+                    sample_paths=sample_paths,
+                    output_dir=OUTPUTS_DIR,
+                    output_name=f"{prefix}_{idx:02d}",
+                    speed=req.speed,
+                    output_format=req.output_format,
+                )
             results.append({**res, "text": line, "urls": {f: f"/media/outputs/{f}" for f in res["files"]}})
         except GenerationCancelledError:
             break

@@ -15,6 +15,7 @@ from scipy.signal import butter, sosfilt
 
 FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
 SUPPORTED_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".webm", ".wma"}
+SUPPORTED_VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".wmv", ".m4v", ".mpeg", ".mpg", ".3gp"}
 
 
 @dataclass
@@ -231,3 +232,210 @@ def convert_to_engine_wav(src_path: Path, dest_wav: Path, target_sr: int) -> Pat
         audio = (audio / peak) * (10.0 ** (-1.0 / 20.0))
     save_wav(dest_wav, audio.astype(np.float32), sr)
     return dest_wav
+
+
+def extract_audio_from_video(
+    video_path: Path,
+    dest_audio: Path,
+    start_sec: float = 0.0,
+    end_sec: float | None = None,
+    audio_format: str = "wav",
+    sample_rate: int = 24000,
+) -> dict:
+    """Extract audio track from any video file into WAV or MP3 using bundled ffmpeg."""
+    if not video_path.exists():
+        raise FileNotFoundError(f"Video file not found: {video_path}")
+    if end_sec is not None and end_sec <= start_sec:
+        raise ValueError("End time must be greater than start time.")
+
+    dest_audio.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [FFMPEG_EXE, "-y", "-v", "error"]
+    if start_sec > 0:
+        cmd.extend(["-ss", str(start_sec)])
+    if end_sec is not None and end_sec > 0:
+        cmd.extend(["-to", str(end_sec)])
+    cmd.extend(["-i", str(video_path), "-vn", "-ac", "1", "-ar", str(sample_rate)])
+    if audio_format == "mp3":
+        cmd.extend(["-b:a", "192k"])
+    cmd.append(str(dest_audio))
+
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 or not dest_audio.exists() or dest_audio.stat().st_size == 0:
+        err_msg = (res.stderr or "").strip() or "No audio stream found in video file."
+        raise ValueError(f"Video audio extraction failed: {err_msg}")
+
+    extracted, sr = load_audio(dest_audio, target_sr=sample_rate)
+    return {
+        "filename": dest_audio.name,
+        "duration_sec": round(len(extracted) / sr, 2),
+        "sample_rate": sr,
+        "size_kb": round(dest_audio.stat().st_size / 1024, 1),
+    }
+
+
+def crop_video(
+    video_path: Path,
+    dest_video: Path,
+    start_sec: float = 0.0,
+    end_sec: float | None = None,
+) -> dict:
+    """Trim/crop a video file between start_sec and end_sec using bundled ffmpeg."""
+    if not video_path.exists():
+        raise FileNotFoundError(f"Video file not found: {video_path}")
+    if end_sec is not None and end_sec <= start_sec:
+        raise ValueError("End time must be greater than start time.")
+
+    dest_video.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [FFMPEG_EXE, "-y", "-v", "error"]
+    if start_sec > 0:
+        cmd.extend(["-ss", str(start_sec)])
+    cmd.extend(["-i", str(video_path)])
+    if end_sec is not None and end_sec > 0:
+        cmd.extend(["-t", str(round(end_sec - max(0.0, start_sec), 3))])
+    cmd.extend(["-c", "copy", "-avoid_negative_ts", "make_zero", str(dest_video)])
+
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 or not dest_video.exists() or dest_video.stat().st_size == 0:
+        err_msg = (res.stderr or "").strip() or "Video crop failed."
+        raise ValueError(f"Video crop failed: {err_msg}")
+
+    return {
+        "filename": dest_video.name,
+        "size_kb": round(dest_video.stat().st_size / 1024, 1),
+    }
+
+
+def _speaker_feature_vector(seg: np.ndarray, sr: int) -> np.ndarray:
+    """Extract a compact speaker-identity embedding (MFCC + pitch + spectral stats)."""
+    mfcc = librosa.feature.mfcc(y=seg, sr=sr, n_mfcc=20)
+    mfcc_mean = np.mean(mfcc, axis=1)
+    mfcc_std = np.std(mfcc, axis=1)
+
+    try:
+        f0 = librosa.yin(seg, fmin=65.0, fmax=420.0, sr=sr)
+        voiced = f0[(f0 > 70.0) & (f0 < 400.0)]
+        f0_med = float(np.median(voiced)) if voiced.size else 150.0
+        f0_iqr = float(np.percentile(voiced, 75) - np.percentile(voiced, 25)) if voiced.size > 4 else 20.0
+    except Exception:
+        f0_med, f0_iqr = 150.0, 20.0
+
+    cent = float(np.mean(librosa.feature.spectral_centroid(y=seg, sr=sr)))
+    vec = np.concatenate([mfcc_mean, mfcc_std, np.array([f0_med / 50.0, f0_iqr / 20.0, cent / 1000.0], dtype=np.float32)])
+    return vec.astype(np.float32)
+
+
+def separate_speakers(
+    audio_path: Path,
+    out_dir: Path,
+    base_stem: str,
+    num_speakers: int | None = None,
+    target_sr: int = 24000,
+) -> list[dict]:
+    """Analyze speaking patterns in an audio file and export one WAV per detected speaker."""
+    from scipy.cluster.hierarchy import fcluster, linkage
+    from scipy.spatial.distance import pdist
+
+    y, sr = load_audio(audio_path, target_sr=target_sr)
+    intervals = librosa.effects.split(y, top_db=28)
+    if len(intervals) == 0:
+        return []
+
+    # Merge tiny pauses (< 0.35s) and drop very short blips (< 0.35s)
+    merged: list[tuple[int, int]] = []
+    min_gap = int(0.35 * sr)
+    min_len = int(0.35 * sr)
+    for s, e in intervals:
+        if merged and (s - merged[-1][1]) < min_gap:
+            merged[-1] = (merged[-1][0], e)
+        else:
+            merged.append((int(s), int(e)))
+
+    # Sub-window long segments (> 3.5s) into ~2.5s windows to capture speaker turns
+    max_win = int(3.5 * sr)
+    step_win = int(2.5 * sr)
+    segments: list[np.ndarray] = []
+    for s, e in merged:
+        if (e - s) < min_len:
+            continue
+        if (e - s) <= max_win:
+            segments.append(y[s:e])
+        else:
+            pos = s
+            while pos < e:
+                end_pos = min(e, pos + step_win)
+                if (end_pos - pos) >= min_len:
+                    segments.append(y[pos:end_pos])
+                elif segments:
+                    segments[-1] = np.concatenate([segments[-1], y[pos:end_pos]])
+                pos = end_pos
+
+    if not segments:
+        return []
+
+    if len(segments) == 1 or num_speakers == 1:
+        labels = [1] * len(segments)
+    else:
+        feats = np.vstack([_speaker_feature_vector(seg, sr) for seg in segments])
+        std = np.std(feats, axis=0)
+        std[std < 1e-6] = 1.0
+        feats_norm = (feats - np.mean(feats, axis=0)) / std
+
+        dists = pdist(feats_norm, metric="cosine")
+        dists = np.nan_to_num(dists, nan=0.0, posinf=1.0, neginf=0.0)
+        z = linkage(dists, method="average")
+
+        if num_speakers and num_speakers >= 2:
+            k = min(num_speakers, len(segments))
+            labels = list(fcluster(z, t=k, criterion="maxclust"))
+        else:
+            # Auto-detect speaker count via cosine distance threshold
+            labels = list(fcluster(z, t=0.45, criterion="distance"))
+            # Cap at 6 speakers for clean UX
+            if len(set(labels)) > 6:
+                labels = list(fcluster(z, t=6, criterion="maxclust"))
+
+    # Group segments by speaker ordered by first appearance
+    order: list[int] = []
+    grouped: dict[int, list[np.ndarray]] = {}
+    for lbl, seg in zip(labels, segments):
+        if lbl not in grouped:
+            order.append(lbl)
+            grouped[lbl] = []
+        grouped[lbl].append(seg)
+
+    gap = np.zeros(int(0.2 * sr), dtype=np.float32)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    speakers_out: list[dict] = []
+
+    for idx, lbl in enumerate(order, start=1):
+        segs = grouped[lbl]
+        parts: list[np.ndarray] = []
+        for s_i, seg in enumerate(segs):
+            parts.append(_apply_fades(seg.copy(), sr, 10, 10))
+            if s_i < len(segs) - 1:
+                parts.append(gap)
+        combined = np.concatenate(parts).astype(np.float32)
+        peak = float(np.max(np.abs(combined))) if combined.size else 0.0
+        if peak > 0:
+            combined = (combined / peak) * (10.0 ** (-1.0 / 20.0))
+
+        dest_path = out_dir / f"{base_stem}_speaker_{idx}.wav"
+        if dest_path.exists():
+            n = 2
+            while (out_dir / f"{base_stem}_speaker_{idx}_{n}.wav").exists():
+                n += 1
+            dest_path = out_dir / f"{base_stem}_speaker_{idx}_{n}.wav"
+
+        save_wav(dest_path, combined, sr)
+        speakers_out.append(
+            {
+                "speaker_label": f"Speaker {idx}",
+                "filename": dest_path.name,
+                "duration_sec": round(len(combined) / sr, 2),
+                "segment_count": len(segs),
+                "size_kb": round(dest_path.stat().st_size / 1024, 1),
+                "peaks": compute_waveform_peaks(combined, num_bars=120),
+            }
+        )
+
+    return speakers_out

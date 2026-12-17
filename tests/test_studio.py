@@ -1,4 +1,4 @@
-"""Comprehensive test suite for Local Voice Cloning Studio."""
+"""Comprehensive test suite for SonicLab Studio."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 import app as studio_app
 from core.audio_engine import AudioEditOptions, audio_stats, compute_waveform_peaks, convert_to_engine_wav, edit_audio, save_wav
-from core.voice_engine import build_output_stem, split_into_chunks
+from core.voice_engine import build_output_stem
 
 
 class TestAudioEngine(unittest.TestCase):
@@ -64,12 +64,6 @@ class TestAudioEngine(unittest.TestCase):
             convert_to_engine_wav(src, dst, target_sr=24000)
             self.assertTrue(dst.exists())
 
-    def test_split_into_chunks(self):
-        text = "First sentence. Second sentence! Third very important sentence? Fourth."
-        chunks = split_into_chunks(text, max_chars=40)
-        self.assertGreaterEqual(len(chunks), 2)
-        self.assertTrue(all(len(c) <= 45 for c in chunks))
-
     def test_build_output_stem_includes_profile_engine_and_settings(self):
         stem = build_output_stem("", "Zeeshan_s_voice", "f5", "nfe24_spd1-00_cfg2-0_p0-0")
         self.assertRegex(stem, r"^Zeeshan_s_voice_f5_nfe24_spd1-00_cfg2-0_p0-0_\d{2}_[A-Za-z]{3}_\d{4}_\d{2}_\d{2}_(AM|PM)$")
@@ -84,7 +78,8 @@ class TestStudioAPI(unittest.TestCase):
         self.cleaned_dir = self.tmp / "audio_cleaned"
         self.profiles_dir = self.tmp / "voice_profiles"
         self.outputs_dir = self.tmp / "outputs"
-        for d in (self.raw_dir, self.cleaned_dir, self.profiles_dir, self.outputs_dir):
+        self.video_crops_dir = self.tmp / "video_crops"
+        for d in (self.raw_dir, self.cleaned_dir, self.profiles_dir, self.outputs_dir, self.video_crops_dir):
             d.mkdir(parents=True, exist_ok=True)
 
         # Create a 1.5s sample WAV in raw_dir
@@ -98,6 +93,7 @@ class TestStudioAPI(unittest.TestCase):
             patch.object(studio_app, "CLEANED_DIR", self.cleaned_dir),
             patch.object(studio_app, "PROFILES_DIR", self.profiles_dir),
             patch.object(studio_app, "OUTPUTS_DIR", self.outputs_dir),
+            patch.object(studio_app, "VIDEO_CROPS_DIR", self.video_crops_dir),
         ]
         for p in self.patches:
             p.start()
@@ -110,9 +106,9 @@ class TestStudioAPI(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_static_and_status(self):
-        self.assertEqual(self.client.get("/").status_code, 200)
-        self.assertEqual(self.client.get("/static/styles.css").status_code, 200)
-        self.assertEqual(self.client.get("/static/app.js").status_code, 200)
+        r = self.client.get("/")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("SonicLab Studio", r.text)
 
         res = self.client.get("/api/status")
         self.assertEqual(res.status_code, 200)
@@ -158,6 +154,44 @@ class TestStudioAPI(unittest.TestCase):
         self.assertTrue((self.cleaned_dir / "cleaned_one.wav").exists())
         self.assertTrue((self.profiles_dir / "Zeeshan" / "samples" / "cleaned_one.wav").exists())
 
+    def test_extract_audio_from_video(self):
+        import subprocess
+        from core.audio_engine import FFMPEG_EXE
+
+        self.client.post("/api/profiles/create", json={"profile_name": "Zeeshan"})
+        video_path = self.tmp / "clip.mp4"
+        subprocess.run(
+            [
+                FFMPEG_EXE, "-y",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2",
+                "-c:a", "aac", "-b:a", "128k",
+                str(video_path),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        res = self.client.post(
+            "/api/video/extract",
+            data={
+                "profile_name": "Zeeshan",
+                "output_format": "wav",
+                "start_sec": "0",
+                "end_sec": "1.0",
+                "add_to_profile": "true",
+            },
+            files={"file": ("clip.mp4", video_path.read_bytes(), "video/mp4")},
+        )
+        self.assertEqual(res.status_code, 200)
+        payload = res.json()
+        self.assertTrue(payload["filename"].startswith("Zeeshan__"))
+        self.assertTrue(payload["filename"].endswith(".wav"))
+        self.assertTrue(payload["added_to_profile"])
+        self.assertGreater(payload["duration_sec"], 0.5)
+        self.assertTrue((self.raw_dir / payload["filename"]).exists())
+        self.assertTrue((self.profiles_dir / "Zeeshan" / "samples" / payload["filename"]).exists())
+
         # Delete raw
         dl = self.client.delete("/api/audio/raw/Zeeshan__uploaded_clip.wav")
         self.assertEqual(dl.status_code, 200)
@@ -176,7 +210,7 @@ class TestStudioAPI(unittest.TestCase):
         self.assertEqual(cr.status_code, 200, cr.text)
         self.assertEqual(cr.json()["name"], "Zeeshan")
         self.assertEqual(cr.json()["sample_count"], 1)
-        self.assertFalse(cr.json()["up_to_date"])
+        self.assertTrue(cr.json()["ready"])
 
         # Add take2
         add = self.client.post(
@@ -186,31 +220,11 @@ class TestStudioAPI(unittest.TestCase):
         self.assertEqual(add.status_code, 200)
         self.assertEqual(add.json()["profile"]["sample_count"], 2)
 
-        # Mock engine.learn_voice_profile so test runs fast without downloading/running XTTS weights
-        def fake_learn(sample_paths, profile_path):
-            self.assertEqual(len(sample_paths), 2)
-            torch.save({"gpt_cond_latent": torch.zeros(1, 32, 1024), "speaker_embedding": torch.zeros(1, 512, 1)}, profile_path)
-            return {"name": profile_path.parent.name, "source_samples": [p.name for p in sample_paths], "created_at": "2026-12-02T20:00:00", "elapsed_sec": 0.42}
-
-        with patch.object(studio_app.engine, "learn_voice_profile", side_effect=fake_learn) as mock_learn:
-            # First train runs on both combined samples
-            tr1 = self.client.post("/api/profiles/Zeeshan/train", json={"force": False})
-            self.assertEqual(tr1.status_code, 200)
-            self.assertFalse(tr1.json()["skipped"])
-            self.assertTrue(tr1.json()["profile"]["up_to_date"])
-            self.assertEqual(mock_learn.call_count, 1)
-
-            # Second train with same samples is skipped automatically
-            tr2 = self.client.post("/api/profiles/Zeeshan/train", json={"force": False})
-            self.assertEqual(tr2.status_code, 200)
-            self.assertTrue(tr2.json()["skipped"])
-            self.assertEqual(mock_learn.call_count, 1)
-
-        # Deleting a sample marks profile as needing training again
+        # Delete a sample
         ds = self.client.delete("/api/profiles/Zeeshan/samples/take2.wav")
         self.assertEqual(ds.status_code, 200)
         self.assertEqual(ds.json()["profile"]["sample_count"], 1)
-        self.assertFalse(ds.json()["profile"]["up_to_date"])
+        self.assertTrue(ds.json()["profile"]["ready"])
 
         # Rename profile
         ren = self.client.post("/api/profiles/Zeeshan/rename", json={"new_name": "Zeeshan_Pro"})
@@ -225,10 +239,10 @@ class TestStudioAPI(unittest.TestCase):
         self.assertFalse((self.profiles_dir / "Zeeshan_Pro").exists())
 
     def test_tts_generate_batch_zip_and_delete(self):
-        # Create a dummy trained profile
-        p_dir = self.profiles_dir / "DemoVoice"
-        p_dir.mkdir(parents=True, exist_ok=True)
-        torch.save({"gpt_cond_latent": torch.zeros(1, 32, 1024), "speaker_embedding": torch.zeros(1, 512, 1)}, p_dir / "profile.pt")
+        # Create a profile with a sample WAV
+        self.client.post("/api/profiles/create", json={"profile_name": "DemoVoice"})
+        samples_dir = self.profiles_dir / "DemoVoice" / "samples"
+        shutil.copy2(self.raw_dir / "sample_voice.wav", samples_dir / "ref.wav")
 
         def fake_synth(**kwargs):
             stem = kwargs["output_name"] or "generated_clip"
@@ -244,21 +258,11 @@ class TestStudioAPI(unittest.TestCase):
                 "elapsed_sec": 0.3,
             }
 
-        # Add a dummy sample WAV for F5-TTS routing check
-        samples_dir = p_dir / "samples"
-        samples_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(self.raw_dir / "sample_voice.wav", samples_dir / "ref.wav")
-
-        with patch.object(studio_app.engine, "synthesize", side_effect=fake_synth), patch.object(
-            studio_app.engine, "synthesize_f5", side_effect=fake_synth
-        ) as mock_f5, patch.object(studio_app.engine, "synthesize_qwen3", side_effect=fake_synth) as mock_qwen3:
-            gen = self.client.post(
-                "/api/tts/generate",
-                json={"text": "Hello world", "profile_name": "DemoVoice", "output_name": "hello_take"},
-            )
-            self.assertEqual(gen.status_code, 200)
-            self.assertEqual(gen.json()["primary_file"], "hello_take.mp3")
-
+        with patch.object(studio_app.engine, "synthesize_f5", side_effect=fake_synth) as mock_f5, patch.object(
+            studio_app.engine, "synthesize_qwen3", side_effect=fake_synth
+        ) as mock_qwen3, patch.object(
+            studio_app.engine, "synthesize_qwen3_voicedesign", side_effect=fake_synth
+        ) as mock_vd:
             gen_f5 = self.client.post(
                 "/api/tts/generate",
                 json={
@@ -266,40 +270,43 @@ class TestStudioAPI(unittest.TestCase):
                     "profile_name": "DemoVoice",
                     "engine": "f5-tts",
                     "ref_text": "Sample text",
-                    "output_name": "hello_f5",
+                    "output_name": "hello_take",
                 },
             )
             self.assertEqual(gen_f5.status_code, 200)
+            self.assertEqual(gen_f5.json()["primary_file"], "hello_take.mp3")
             self.assertEqual(mock_f5.call_count, 1)
-
-            # F5-TTS also works on an untrained profile (no profile.pt, only samples/*.wav)
-            self.client.post("/api/profiles/create", json={"profile_name": "UntrainedF5"})
-            untrained_samples = self.profiles_dir / "UntrainedF5" / "samples"
-            shutil.copy2(self.raw_dir / "sample_voice.wav", untrained_samples / "clip.wav")
-            gen_f5_untrained = self.client.post(
-                "/api/tts/generate",
-                json={"text": "Zero shot", "profile_name": "UntrainedF5", "engine": "f5-tts", "output_name": "f5_zero"},
-            )
-            self.assertEqual(gen_f5_untrained.status_code, 200)
-            self.assertEqual(mock_f5.call_count, 2)
 
             gen_qwen3 = self.client.post(
                 "/api/tts/generate",
-                json={"text": "Hello Qwen3", "profile_name": "UntrainedF5", "engine": "qwen3-tts", "output_name": "qwen3_zero"},
+                json={"text": "Hello Qwen3", "profile_name": "DemoVoice", "engine": "qwen3-tts", "output_name": "qwen3_zero"},
             )
             self.assertEqual(gen_qwen3.status_code, 200)
             self.assertEqual(mock_qwen3.call_count, 1)
 
+            gen_vd = self.client.post(
+                "/api/tts/generate",
+                json={
+                    "text": "Hello VoiceDesign",
+                    "engine": "qwen3-voicedesign",
+                    "voice_instruct": "Warm calm narrator",
+                    "output_name": "vd_take",
+                },
+            )
+            self.assertEqual(gen_vd.status_code, 200)
+            self.assertEqual(mock_vd.call_count, 1)
+
             batch = self.client.post(
                 "/api/tts/batch",
-                json={"lines": ["Line one", "Line two"], "profile_name": "DemoVoice", "prefix": "bclip"},
+                json={"lines": ["Line one", "Line two"], "profile_name": "DemoVoice", "engine": "f5-tts", "prefix": "bclip"},
             )
             self.assertEqual(batch.status_code, 200)
             self.assertEqual(batch.json()["count"], 2)
 
+            self.client.post("/api/profiles/create", json={"profile_name": "EmptyProf"})
             bad_batch = self.client.post(
                 "/api/tts/batch",
-                json={"lines": ["Line one"], "profile_name": "UntrainedF5", "prefix": "bad"},
+                json={"lines": ["Line one"], "profile_name": "EmptyProf", "prefix": "bad"},
             )
             self.assertEqual(bad_batch.status_code, 400)
 
@@ -319,6 +326,134 @@ class TestStudioAPI(unittest.TestCase):
         c_res = self.client.post("/api/tts/cancel")
         self.assertEqual(c_res.status_code, 200)
         self.assertEqual(c_res.json()["status"], "stopping")
+
+    def test_ai_models_endpoints(self):
+        # /models serves the studio UI
+        page = self.client.get("/models")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("SonicLab Studio", page.text)
+
+        # List models
+        res = self.client.get("/api/models")
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertIn("models", data)
+        ids = {m["id"] for m in data["models"]}
+        self.assertEqual(ids, {"f5-tts", "qwen3-tts", "qwen3-tts-1.7b", "qwen3-voicedesign"})
+        for m in data["models"]:
+            self.assertIn("estimated_bytes", m)
+            self.assertIn("disk_bytes", m)
+            self.assertIn("download", m)
+
+        # Empty download selection returns 400
+        bad_dl = self.client.post("/api/models/download", json={"model_ids": []})
+        self.assertEqual(bad_dl.status_code, 400)
+
+        # Unknown model cancel/delete returns 400
+        bad_cancel = self.client.post("/api/models/download/cancel", json={"model_id": "nope"})
+        self.assertEqual(bad_cancel.status_code, 400)
+        bad_del = self.client.delete("/api/models/nope")
+        self.assertEqual(bad_del.status_code, 400)
+
+    def test_crop_audio_endpoint(self):
+        wav_bytes = (self.raw_dir / "sample_voice.wav").read_bytes()
+        up = self.client.post(
+            "/api/audio/upload",
+            files={"file": ("crop_src.wav", wav_bytes, "audio/wav")},
+        )
+        self.assertEqual(up.status_code, 200)
+        fname = up.json()["filename"]
+
+        crop_res = self.client.post(
+            "/api/audio/crop",
+            json={
+                "filename": fname,
+                "start_sec": 0.4,
+                "end_sec": 1.4,
+                "output_name": "cropped_clip",
+                "save_to_profile": False,
+            },
+        )
+        self.assertEqual(crop_res.status_code, 200)
+        cdata = crop_res.json()
+        self.assertEqual(cdata["filename"], "cropped_clip.wav")
+        self.assertAlmostEqual(cdata["stats"]["duration_sec"], 1.0, delta=0.1)
+        self.assertTrue((self.cleaned_dir / "cropped_clip.wav").exists())
+
+    def test_crop_video_endpoint(self):
+        import subprocess
+        from core.audio_engine import FFMPEG_EXE
+
+        video_path = self.tmp / "crop_src.mp4"
+        subprocess.run(
+            [
+                FFMPEG_EXE, "-y",
+                "-f", "lavfi", "-i", "color=c=black:s=160x120:d=2.0",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2.0",
+                "-c:a", "aac", "-shortest",
+                str(video_path),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with video_path.open("rb") as f:
+            res = self.client.post(
+                "/api/video/crop",
+                data={"start_sec": "0.2", "end_sec": "1.2"},
+                files={"file": ("crop_src.mp4", f, "video/mp4")},
+            )
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertTrue(data["filename"].startswith("crop_src_cropped"))
+        self.assertTrue(data["url"].startswith("/media/videos/"))
+        self.assertTrue((self.video_crops_dir / data["filename"]).exists())
+
+    def test_separate_speakers_from_video(self):
+        import subprocess
+        from core.audio_engine import FFMPEG_EXE
+
+        sr = 24000
+        # Build a 2-speaker audio track: 1.0s low-pitch (130 Hz) + 0.6s silence + 1.0s high-pitch (320 Hz)
+        t = np.linspace(0, 1.0, sr, endpoint=False, dtype=np.float32)
+        spk1 = 0.35 * np.sin(2 * np.pi * 130 * t)
+        spk2 = 0.35 * np.sin(2 * np.pi * 320 * t)
+        sil = np.zeros(int(0.6 * sr), dtype=np.float32)
+        combo = np.concatenate([spk1, sil, spk2]).astype(np.float32)
+        wav_path = self.tmp / "two_speakers.wav"
+        save_wav(wav_path, combo, sr)
+
+        video_path = self.tmp / "two_speakers.mp4"
+        subprocess.run(
+            [
+                FFMPEG_EXE, "-y",
+                "-f", "lavfi", "-i", "color=c=black:s=160x120:d=2.6",
+                "-i", str(wav_path),
+                "-c:a", "aac", "-shortest",
+                str(video_path),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        with video_path.open("rb") as f:
+            res = self.client.post(
+                "/api/video/extract",
+                data={
+                    "output_format": "wav",
+                    "separate_speakers_flag": "true",
+                    "num_speakers": "2",
+                },
+                files={"file": ("panel_clip.mp4", f, "video/mp4")},
+            )
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertTrue((self.raw_dir / data["filename"]).exists())
+        self.assertEqual(len(data["speakers"]), 2)
+        for sp in data["speakers"]:
+            self.assertTrue((self.raw_dir / sp["filename"]).exists())
+            self.assertTrue(sp["url"].startswith("/media/raw/"))
 
 
 if __name__ == "__main__":
