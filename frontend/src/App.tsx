@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./lib/api";
 import { ModalDialog, type ModalRequest } from "./components/ModalDialog";
-import { TabNav } from "./components/TabNav";
 import { Topbar } from "./components/Topbar";
-import { BatchTab } from "./tabs/BatchTab";
+import { DocsTab } from "./tabs/DocsTab";
 import { EditorTab } from "./tabs/EditorTab";
-import { GeneratorTab } from "./tabs/GeneratorTab";
 import { ModelsTab } from "./tabs/ModelsTab";
 import { ProfilesTab } from "./tabs/ProfilesTab";
+import { SynthesizeTab } from "./tabs/SynthesizeTab";
 import { VideoTab } from "./tabs/VideoTab";
 import type { AudioFileItem, GenHistoryItem, ModelInfo, ModelsPayload, StatusResponse, TabId, VoiceProfile } from "./types/studio";
 
@@ -16,9 +15,20 @@ export function App() {
     return localStorage.getItem("vc_theme") === "light" ? "light" : "dark";
   });
   const [activeTab, setActiveTab] = useState<TabId>(() => {
-    if (window.location.pathname === "/models" || window.location.hash === "#models") return "models";
-    return "profiles";
+    const valid: TabId[] = ["synthesize", "profiles", "editor", "video", "models", "docs"];
+    const hash = window.location.hash.replace(/^#/, "") as TabId;
+    if (valid.includes(hash)) return hash;
+    if (window.location.pathname === "/models") return "models";
+    const saved = localStorage.getItem("vc_active_tab") as TabId | null;
+    return saved && valid.includes(saved) ? saved : "synthesize";
   });
+
+  useEffect(() => {
+    localStorage.setItem("vc_active_tab", activeTab);
+    if (window.location.hash !== `#${activeTab}`) {
+      window.history.replaceState(null, "", `#${activeTab}`);
+    }
+  }, [activeTab]);
 
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [profiles, setProfiles] = useState<VoiceProfile[]>([]);
@@ -30,9 +40,6 @@ export function App() {
 
   const [selectedRawFile, setSelectedRawFile] = useState("");
   const [selectedProfile, setSelectedProfile] = useState("");
-  const [genSpeed, setGenSpeed] = useState(1.0);
-  const [genTemp, setGenTemp] = useState(0.7);
-  const [genRep, setGenRep] = useState(5.0);
   const [history, setHistory] = useState<GenHistoryItem[]>(() => {
     try {
       return JSON.parse(localStorage.getItem("vc_gen_history") || "[]");
@@ -118,30 +125,33 @@ export function App() {
     });
   }, []);
 
-  const applyModelsPayload = useCallback((payload: ModelsPayload) => {
-    setModels(payload.models || []);
-    setTotalDiskBytes(payload.total_disk_bytes || 0);
-    const anyDl = (payload.models || []).some((m) => m.download?.status === "downloading");
-    if (anyDl && !sseRef.current) {
-      const es = new EventSource("/api/models/stream");
-      sseRef.current = es;
-      es.onmessage = (ev) => {
-        try {
-          applyModelsPayload(JSON.parse(ev.data) as ModelsPayload);
-        } catch {
-          // ignore
-        }
-      };
-      es.onerror = () => {
-        es.close();
+  const applyModelsPayload = useCallback(
+    (payload: ModelsPayload) => {
+      setModels(payload.models || []);
+      setTotalDiskBytes(payload.total_disk_bytes || 0);
+      const anyDl = (payload.models || []).some((m) => m.download?.status === "downloading");
+      if (anyDl && !sseRef.current) {
+        const es = new EventSource("/api/models/stream");
+        sseRef.current = es;
+        es.onmessage = (ev) => {
+          try {
+            applyModelsPayload(JSON.parse(ev.data) as ModelsPayload);
+          } catch {
+            // ignore
+          }
+        };
+        es.onerror = () => {
+          es.close();
+          sseRef.current = null;
+        };
+      } else if (!anyDl && sseRef.current) {
+        sseRef.current.close();
         sseRef.current = null;
-      };
-    } else if (!anyDl && sseRef.current) {
-      sseRef.current.close();
-      sseRef.current = null;
-      refreshStatus().catch(() => {});
-    }
-  }, [refreshStatus]);
+        refreshStatus().catch(() => {});
+      }
+    },
+    [refreshStatus]
+  );
 
   const refreshModels = useCallback(async () => {
     const data = await api<ModelsPayload>("/api/models");
@@ -178,17 +188,35 @@ export function App() {
         }}
         status={status}
         anyDownloading={anyDownloading}
-      />
-
-      <TabNav
         activeTab={activeTab}
-        onSelect={(tab) => {
+        onSelectTab={(tab) => {
           setActiveTab(tab);
           if (tab === "models") refreshModels().catch(() => {});
         }}
       />
 
-      <main className="w-full max-w-[1340px] mx-auto px-4 md:px-7 py-6 pb-16 flex-1">
+      <main className="w-full px-3 md:px-4 py-3 flex-1">
+        {activeTab === "synthesize" && (
+          <SynthesizeTab
+            profiles={profiles}
+            outputs={outputs}
+            status={status}
+            selectedProfile={selectedProfile}
+            onSelectProfile={setSelectedProfile}
+            history={history}
+            onHistoryChange={(items) => {
+              setHistory(items);
+              localStorage.setItem("vc_gen_history", JSON.stringify(items));
+            }}
+            onGoProfiles={() => setActiveTab("profiles")}
+            onGoModels={() => setActiveTab("models")}
+            onRefreshOutputs={refreshOutputs}
+            onRefreshStatus={refreshStatus}
+            showToast={showToast}
+            confirmAction={confirmAction}
+          />
+        )}
+
         {activeTab === "profiles" && (
           <ProfilesTab
             profiles={profiles}
@@ -198,8 +226,9 @@ export function App() {
             onRefreshStatus={refreshStatus}
             onUseProfile={(name) => {
               setSelectedProfile(name);
-              setActiveTab("generator");
+              setActiveTab("synthesize");
             }}
+            onGoVideo={() => setActiveTab("video")}
             showToast={showToast}
             confirmAction={confirmAction}
             promptAction={promptAction}
@@ -219,7 +248,7 @@ export function App() {
             onGoVideo={() => setActiveTab("video")}
             onUseInGenerator={(prof) => {
               if (prof) setSelectedProfile(prof);
-              setActiveTab("generator");
+              setActiveTab("synthesize");
             }}
             onRefreshAll={refreshAll}
             showToast={showToast}
@@ -241,47 +270,9 @@ export function App() {
               setActiveTab("editor");
             }}
             onRefreshProfiles={refreshProfiles}
+            onGoLibrary={() => setActiveTab("profiles")}
             showToast={showToast}
             promptAction={promptAction}
-          />
-        )}
-
-        {activeTab === "generator" && (
-          <GeneratorTab
-            profiles={profiles}
-            status={status}
-            selectedProfile={selectedProfile}
-            onSelectProfile={setSelectedProfile}
-            genSpeed={genSpeed}
-            setGenSpeed={setGenSpeed}
-            genTemp={genTemp}
-            setGenTemp={setGenTemp}
-            genRep={genRep}
-            setGenRep={setGenRep}
-            history={history}
-            onHistoryChange={(items) => {
-              setHistory(items);
-              localStorage.setItem("vc_gen_history", JSON.stringify(items));
-            }}
-            onGoModels={() => setActiveTab("models")}
-            onRefreshOutputs={refreshOutputs}
-            onRefreshStatus={refreshStatus}
-            showToast={showToast}
-            confirmAction={confirmAction}
-          />
-        )}
-
-        {activeTab === "batch" && (
-          <BatchTab
-            profiles={profiles}
-            outputs={outputs}
-            languages={status?.languages || [{ code: "en", name: "English" }]}
-            genSpeed={genSpeed}
-            genTemp={genTemp}
-            genRep={genRep}
-            onRefreshOutputs={refreshOutputs}
-            showToast={showToast}
-            confirmAction={confirmAction}
           />
         )}
 
@@ -295,6 +286,8 @@ export function App() {
             confirmAction={confirmAction}
           />
         )}
+
+        {activeTab === "docs" && <DocsTab />}
       </main>
 
       {toast && (

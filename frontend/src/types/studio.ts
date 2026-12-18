@@ -1,4 +1,4 @@
-export type TabId = "profiles" | "editor" | "video" | "generator" | "batch" | "models";
+export type TabId = "synthesize" | "profiles" | "editor" | "video" | "models" | "docs";
 
 export type EngineId = "f5-tts" | "qwen3-tts" | "qwen3-tts-1.7b" | "qwen3-voicedesign";
 
@@ -45,6 +45,9 @@ export interface VoiceProfile {
   ready: boolean;
   sample_count: number;
   samples: ProfileSample[];
+  role?: string;
+  accent?: string;
+  transcript?: string;
   created_at: string;
 }
 
@@ -71,6 +74,7 @@ export interface SynthesizeResponse {
   chunks: number;
   elapsed_sec: number;
   engine: string;
+  segments?: { speaker?: string; text: string; start: number; end: number }[];
   urls: Record<string, string>;
 }
 
@@ -86,6 +90,8 @@ export interface GenHistoryItem {
   duration_sec: number;
   elapsed_sec: number;
   textPreview: string;
+  fullText?: string;
+  segments?: { speaker?: string; text: string; start: number; end: number }[];
   ts: number;
 }
 

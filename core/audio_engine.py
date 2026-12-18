@@ -354,19 +354,23 @@ def separate_speakers(
     max_win = int(3.5 * sr)
     step_win = int(2.5 * sr)
     segments: list[np.ndarray] = []
+    seg_spans: list[tuple[float, float]] = []
     for s, e in merged:
         if (e - s) < min_len:
             continue
         if (e - s) <= max_win:
             segments.append(y[s:e])
+            seg_spans.append((s / sr, e / sr))
         else:
             pos = s
             while pos < e:
                 end_pos = min(e, pos + step_win)
                 if (end_pos - pos) >= min_len:
                     segments.append(y[pos:end_pos])
+                    seg_spans.append((pos / sr, end_pos / sr))
                 elif segments:
                     segments[-1] = np.concatenate([segments[-1], y[pos:end_pos]])
+                    seg_spans[-1] = (seg_spans[-1][0], end_pos / sr)
                 pos = end_pos
 
     if not segments:
@@ -396,24 +400,36 @@ def separate_speakers(
 
     # Group segments by speaker ordered by first appearance
     order: list[int] = []
-    grouped: dict[int, list[np.ndarray]] = {}
-    for lbl, seg in zip(labels, segments):
+    grouped: dict[int, list[tuple[np.ndarray, tuple[float, float]]]] = {}
+    for lbl, seg, sp_span in zip(labels, segments, seg_spans):
         if lbl not in grouped:
             order.append(lbl)
             grouped[lbl] = []
-        grouped[lbl].append(seg)
+        grouped[lbl].append((seg, sp_span))
 
-    gap = np.zeros(int(0.2 * sr), dtype=np.float32)
+    gap_sec = 0.2
+    gap = np.zeros(int(gap_sec * sr), dtype=np.float32)
     out_dir.mkdir(parents=True, exist_ok=True)
     speakers_out: list[dict] = []
 
     for idx, lbl in enumerate(order, start=1):
-        segs = grouped[lbl]
+        items = grouped[lbl]
         parts: list[np.ndarray] = []
-        for s_i, seg in enumerate(segs):
+        source_spans: list[dict[str, float]] = []
+        dst_cursor = 0.0
+        for s_i, (seg, (orig_s, orig_e)) in enumerate(items):
+            seg_dur = len(seg) / float(sr)
+            source_spans.append({
+                "orig_start": round(orig_s, 3),
+                "orig_end": round(orig_e, 3),
+                "dst_start": round(dst_cursor, 3),
+                "dst_end": round(dst_cursor + seg_dur, 3),
+            })
+            dst_cursor += seg_dur
             parts.append(_apply_fades(seg.copy(), sr, 10, 10))
-            if s_i < len(segs) - 1:
+            if s_i < len(items) - 1:
                 parts.append(gap)
+                dst_cursor += gap_sec
         combined = np.concatenate(parts).astype(np.float32)
         peak = float(np.max(np.abs(combined))) if combined.size else 0.0
         if peak > 0:
@@ -432,9 +448,10 @@ def separate_speakers(
                 "speaker_label": f"Speaker {idx}",
                 "filename": dest_path.name,
                 "duration_sec": round(len(combined) / sr, 2),
-                "segment_count": len(segs),
+                "segment_count": len(items),
                 "size_kb": round(dest_path.stat().st_size / 1024, 1),
                 "peaks": compute_waveform_peaks(combined, num_bars=120),
+                "source_spans": source_spans,
             }
         )
 

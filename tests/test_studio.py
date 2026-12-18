@@ -66,9 +66,9 @@ class TestAudioEngine(unittest.TestCase):
 
     def test_build_output_stem_includes_profile_engine_and_settings(self):
         stem = build_output_stem("", "Zeeshan_s_voice", "f5", "nfe24_spd1-00_cfg2-0_p0-0")
-        self.assertRegex(stem, r"^Zeeshan_s_voice_f5_nfe24_spd1-00_cfg2-0_p0-0_\d{2}_[A-Za-z]{3}_\d{4}_\d{2}_\d{2}_(AM|PM)$")
+        self.assertRegex(stem, r"^Zeeshan_s_voice_\d{2}_[A-Za-z]{3}_\d{2}_\d{2}_\d{2}_(AM|PM)$")
         custom = build_output_stem("My Intro", "Zeeshan", "xtts", "en_spd1-00_tmp0-70")
-        self.assertEqual(custom, "My_Intro_Zeeshan_xtts_en_spd1-00_tmp0-70")
+        self.assertEqual(custom, "My_Intro")
 
 
 class TestStudioAPI(unittest.TestCase):
@@ -94,6 +94,7 @@ class TestStudioAPI(unittest.TestCase):
             patch.object(studio_app, "PROFILES_DIR", self.profiles_dir),
             patch.object(studio_app, "OUTPUTS_DIR", self.outputs_dir),
             patch.object(studio_app, "VIDEO_CROPS_DIR", self.video_crops_dir),
+            patch.object(studio_app.model_manager, "_custom_path", self.tmp / "custom_models.json"),
         ]
         for p in self.patches:
             p.start()
@@ -339,7 +340,7 @@ class TestStudioAPI(unittest.TestCase):
         data = res.json()
         self.assertIn("models", data)
         ids = {m["id"] for m in data["models"]}
-        self.assertEqual(ids, {"f5-tts", "qwen3-tts", "qwen3-tts-1.7b", "qwen3-voicedesign"})
+        self.assertTrue({"f5-tts", "qwen3-tts", "qwen3-tts-1.7b", "qwen3-voicedesign"}.issubset(ids))
         for m in data["models"]:
             self.assertIn("estimated_bytes", m)
             self.assertIn("disk_bytes", m)
@@ -454,6 +455,102 @@ class TestStudioAPI(unittest.TestCase):
         for sp in data["speakers"]:
             self.assertTrue((self.raw_dir / sp["filename"]).exists())
             self.assertTrue(sp["url"].startswith("/media/raw/"))
+
+    def test_profile_metadata_upload_dialogue_and_custom_model(self):
+        # Create profile with role, accent & transcript
+        cr = self.client.post(
+            "/api/profiles/create",
+            json={
+                "profile_name": "HostVoice",
+                "role": "Podcast Host",
+                "accent": "Indian English",
+                "transcript": "Hello everyone welcome back.",
+            },
+        )
+        self.assertEqual(cr.status_code, 200)
+        self.assertEqual(cr.json()["role"], "Podcast Host")
+        self.assertEqual(cr.json()["transcript"], "Hello everyone welcome back.")
+
+        # Direct sample upload with auto_clean=false
+        wav_bytes = (self.raw_dir / "sample_voice.wav").read_bytes()
+        up = self.client.post(
+            "/api/profiles/HostVoice/upload",
+            data={"auto_clean": "false"},
+            files={"file": ("host_clip.wav", wav_bytes, "audio/wav")},
+        )
+        self.assertEqual(up.status_code, 200)
+        self.assertEqual(up.json()["profile"]["sample_count"], 1)
+
+        # Multi-speaker dialogue endpoint
+        def fake_synth(**kwargs):
+            stem = kwargs["output_name"] or "dlg"
+            out_dir = kwargs["output_dir"]
+            save_wav(out_dir / f"{stem}.wav", np.zeros(12000, dtype=np.float32), 24000)
+            return {
+                "stem": stem,
+                "files": [f"{stem}.wav"],
+                "primary_file": f"{stem}.wav",
+                "duration_sec": 0.5,
+                "chunks": 1,
+                "elapsed_sec": 0.1,
+                "engine": "f5-tts",
+            }
+
+        with patch.object(studio_app.engine, "synthesize_f5", side_effect=fake_synth):
+            dlg = self.client.post(
+                "/api/tts/dialogue",
+                json={
+                    "lines": [
+                        {"profile_name": "HostVoice", "text": "Line one"},
+                        {"profile_name": "HostVoice", "text": "Line two"},
+                    ],
+                    "engine": "f5-tts",
+                    "output_format": "wav",
+                },
+            )
+            self.assertEqual(dlg.status_code, 200)
+            self.assertEqual(dlg.json()["count"], 2)
+            self.assertEqual(len(dlg.json()["segments"]), 2)
+
+        # Custom model registration & cleanup
+        cm = self.client.post(
+            "/api/models/custom",
+            json={"name": "Test Custom Model", "repo_id": "Org/Test-Model", "adapter": "qwen3-tts"},
+        )
+        self.assertEqual(cm.status_code, 200)
+        cid = cm.json()["model"]["id"]
+        del_cm = self.client.delete(f"/api/models/{cid}")
+        self.assertEqual(del_cm.status_code, 200)
+
+    def test_transcribe_media_endpoint(self):
+        fake_res = {
+            "text": "Hello world",
+            "segments": [{"text": "Hello world", "start": 0.0, "end": 1.2}],
+            "words": [
+                {"word": "Hello", "start": 0.0, "end": 0.5},
+                {"word": "world", "start": 0.6, "end": 1.2},
+            ],
+            "duration_sec": 1.2,
+            "model": "openai/whisper-large-v3-turbo",
+            "elapsed_sec": 0.3,
+            "cached": False,
+        }
+        with patch.object(studio_app, "transcribe_audio", return_value=fake_res) as mock_tr:
+            res = self.client.post("/api/audio/transcribe", json={"media_url": "/media/raw/sample_voice.wav"})
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertEqual(data["text"], "Hello world")
+            self.assertEqual(len(data["words"]), 2)
+            mock_tr.assert_called_once()
+
+        with patch.object(studio_app, "get_cached_transcript", return_value=fake_res):
+            cached_res = self.client.get("/api/audio/transcript?media_url=/media/raw/sample_voice.wav")
+            self.assertEqual(cached_res.status_code, 200)
+            self.assertTrue(cached_res.json()["found"])
+            self.assertEqual(cached_res.json()["transcript"]["text"], "Hello world")
+
+        bad = self.client.post("/api/audio/transcribe", json={"media_url": "/etc/passwd"})
+        self.assertEqual(bad.status_code, 400)
 
 
 if __name__ == "__main__":

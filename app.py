@@ -32,6 +32,14 @@ from core.audio_engine import (
     separate_speakers,
 )
 from core.model_manager import ModelManager
+from core.transcriber import (
+    DEFAULT_ASR_MODEL,
+    get_cached_transcript,
+    save_cached_transcript,
+    slice_transcript_for_spans,
+    transcribe_audio,
+    unload_transcriber,
+)
 from core.voice_engine import (
     GenerationCancelledError,
     SUPPORTED_LANGUAGES,
@@ -49,9 +57,10 @@ CLEANED_DIR = BASE_DIR / "audio_cleaned"
 PROFILES_DIR = BASE_DIR / "voice_profiles"
 OUTPUTS_DIR = BASE_DIR / "outputs"
 VIDEO_CROPS_DIR = BASE_DIR / "video_crops"
+TRANSCRIPTS_DIR = BASE_DIR / "transcripts_cache"
 FRONTEND_DIST_DIR = BASE_DIR / "frontend" / "dist"
 
-for d in (RAW_DIR, CLEANED_DIR, PROFILES_DIR, OUTPUTS_DIR, VIDEO_CROPS_DIR):
+for d in (RAW_DIR, CLEANED_DIR, PROFILES_DIR, OUTPUTS_DIR, VIDEO_CROPS_DIR, TRANSCRIPTS_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="SonicLab Studio", version="1.0.0")
@@ -128,6 +137,15 @@ class CreateProfileRequest(BaseModel):
     profile_name: str
     cleaned_filenames: list[str] = []
     raw_filenames: list[str] = []
+    role: str = ""
+    accent: str = ""
+    transcript: str = ""
+
+
+class UpdateProfileRequest(BaseModel):
+    role: str = ""
+    accent: str = ""
+    transcript: str = ""
 
 
 class AddProfileSamplesRequest(BaseModel):
@@ -167,6 +185,29 @@ class BatchSynthesizeRequest(BaseModel):
     temperature: float = Field(0.7, ge=0.1, le=1.0)
     repetition_penalty: float = Field(5.0, ge=1.0, le=10.0)
     output_format: str = "mp3"
+
+
+class DialogueLine(BaseModel):
+    profile_name: str
+    text: str
+
+
+class DialogueRequest(BaseModel):
+    lines: list[DialogueLine]
+    engine: str = "f5-tts"
+    language: str = "en"
+    speed: float = Field(1.0, ge=0.6, le=1.5)
+    temperature: float = Field(0.7, ge=0.1, le=1.0)
+    repetition_penalty: float = Field(5.0, ge=1.0, le=10.0)
+    pause_sec: float = Field(0.35, ge=0.0, le=2.0)
+    output_format: str = "mp3"
+
+
+class CustomModelRequest(BaseModel):
+    name: str
+    repo_id: str
+    adapter: str = "qwen3-clone"
+    notes: str = ""
 
 
 class ModelDownloadRequest(BaseModel):
@@ -275,9 +316,19 @@ def delete_ai_model(model_id: str) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.post("/api/models/custom")
+def register_custom_model(req: CustomModelRequest) -> dict:
+    try:
+        model = model_manager.add_custom_model(req.name, req.repo_id, req.adapter, req.notes)
+        return {"model": model, "models": model_manager.list_models()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/models/unload")
 def unload_models() -> dict:
     engine.unload_all()
+    unload_transcriber()
     return {"status": "unloaded"}
 
 
@@ -313,6 +364,7 @@ async def extract_video_audio(
     add_to_profile: bool = Form(False),
     separate_speakers_flag: bool = Form(False),
     num_speakers: int = Form(0),
+    transcribe_flag: bool = Form(True),
 ) -> dict:
     original = Path(file.filename or "video.mp4")
     v_ext = original.suffix.lower() if original.suffix.lower() in SUPPORTED_VIDEO_EXTS else ".mp4"
@@ -373,12 +425,29 @@ async def extract_video_audio(
         for sp in speakers_list:
             sp["url"] = f"/media/raw/{sp['filename']}"
 
+    transcript_data = None
+    transcript_error = None
+    if transcribe_flag:
+        try:
+            transcript_data = transcribe_audio(dest_audio, cache_dir=TRANSCRIPTS_DIR)
+            if transcript_data and speakers_list:
+                for sp in speakers_list:
+                    spans = sp.get("source_spans") or []
+                    if spans:
+                        sp_tr = slice_transcript_for_spans(transcript_data, spans, sp["duration_sec"])
+                        sp["transcript"] = sp_tr
+                        save_cached_transcript(RAW_DIR / sp["filename"], sp_tr, TRANSCRIPTS_DIR)
+        except Exception as exc:
+            transcript_error = str(exc)
+
     return {
         **info,
         "url": f"/media/raw/{dest_audio.name}",
         "profile_name": prof_prefix,
         "added_to_profile": added_to_profile,
         "speakers": speakers_list,
+        "transcript": transcript_data,
+        "transcript_error": transcript_error,
     }
 
 
@@ -679,6 +748,9 @@ def _profile_info(p_dir: Path) -> dict:
         "ready": len(current_samples) > 0,
         "sample_count": len(current_samples),
         "samples": current_samples,
+        "role": meta.get("role", ""),
+        "accent": meta.get("accent", ""),
+        "transcript": meta.get("transcript", ""),
         "created_at": meta.get("created_at", ""),
     }
 
@@ -701,6 +773,9 @@ def create_profile(req: CreateProfileRequest) -> dict:
     samples_dir.mkdir(parents=True, exist_ok=True)
     meta = {
         "name": p_dir.name,
+        "role": req.role.strip(),
+        "accent": req.accent.strip(),
+        "transcript": req.transcript.strip(),
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "trained_at": "",
         "trained_samples": [],
@@ -726,6 +801,68 @@ def _copy_sample_unique(src: Path, samples_dir: Path) -> str:
         dest = samples_dir / f"{src.stem}_{idx}{src.suffix}"
     shutil.copy2(src, dest)
     return dest.name
+
+
+@app.patch("/api/profiles/{name}")
+def update_profile_meta(name: str, req: UpdateProfileRequest) -> dict:
+    p_dir = _profile_dir(name)
+    if not p_dir.exists():
+        raise HTTPException(status_code=404, detail="Profile not found.")
+    meta = _read_profile_meta(p_dir)
+    meta["role"] = req.role.strip()
+    meta["accent"] = req.accent.strip()
+    meta["transcript"] = req.transcript.strip()
+    _write_profile_meta(p_dir, meta)
+    return _profile_info(p_dir)
+
+
+@app.post("/api/profiles/{name}/upload")
+async def upload_profile_sample(
+    name: str,
+    file: UploadFile = File(...),
+    auto_clean: bool = Form(True),
+) -> dict:
+    p_dir = _profile_dir(name)
+    if not p_dir.exists():
+        raise HTTPException(status_code=404, detail="Profile not found.")
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
+
+    original = Path(file.filename or "sample.webm")
+    ext = original.suffix.lower() if original.suffix.lower() in SUPPORTED_AUDIO_EXTS else ".webm"
+    stem = sanitize_name(original.stem, f"clip_{datetime.now().strftime('%d_%b_%Y_%I_%M_%p')}")
+    raw_dest = _safe_path(RAW_DIR, f"{p_dir.name}__{stem}{ext}")
+    raw_dest.write_bytes(content)
+
+    samples_dir = p_dir / "samples"
+    samples_dir.mkdir(parents=True, exist_ok=True)
+    if auto_clean:
+        raw_audio, raw_sr = load_audio(raw_dest, target_sr=24000)
+        opts = AudioEditOptions(
+            apply_highpass=True,
+            highpass_hz=80,
+            apply_denoise=True,
+            denoise_strength=0.55,
+            remove_silence=True,
+            silence_top_db=28,
+            target_sr=24000,
+            target_peak_dbfs=-1.0,
+        )
+        cleaned, sr = edit_audio(raw_audio, raw_sr, opts)
+        cleaned_name = f"{stem}_cleaned.wav"
+        cleaned_dest = samples_dir / cleaned_name
+        if cleaned_dest.exists():
+            idx = 2
+            while (samples_dir / f"{stem}_cleaned_{idx}.wav").exists():
+                idx += 1
+            cleaned_dest = samples_dir / f"{stem}_cleaned_{idx}.wav"
+        save_wav(cleaned_dest, cleaned, sr)
+        sample_name = cleaned_dest.name
+    else:
+        sample_name = _copy_sample_unique(raw_dest, samples_dir)
+
+    return {"sample": sample_name, "profile": _profile_info(p_dir)}
 
 
 @app.post("/api/profiles/{name}/samples")
@@ -907,6 +1044,153 @@ def generate_tts_batch(req: BatchSynthesizeRequest) -> dict:
     return {"count": len(results), "items": results, "cancelled": engine.is_cancelled()}
 
 
+@app.post("/api/tts/dialogue")
+def generate_tts_dialogue(req: DialogueRequest) -> dict:
+    import time as _time
+    import numpy as np
+    import soundfile as sf
+    from core.audio_engine import export_mp3
+
+    valid_lines = [l for l in req.lines if l.text.strip() and l.profile_name.strip()]
+    if not valid_lines:
+        raise HTTPException(status_code=400, detail="Provide at least one dialogue line with a profile and text.")
+
+    t0 = _time.perf_counter()
+    engine.clear_cancel()
+    parts: list[np.ndarray] = []
+    segments: list[dict] = []
+    cursor_sec = 0.0
+    target_sr = 24000
+
+    for idx, line in enumerate(valid_lines, start=1):
+        if engine.is_cancelled():
+            break
+        p_dir = _profile_dir(line.profile_name)
+        sample_paths = _list_profile_samples(p_dir / "samples")
+        if not sample_paths:
+            raise HTTPException(status_code=400, detail=f"Profile '{line.profile_name}' has no voice samples.")
+        meta = _read_profile_meta(p_dir)
+        ref_text = meta.get("transcript", "")
+        if req.engine in ("qwen3-tts", "qwen3-tts-1.7b"):
+            res = engine.synthesize_qwen3(
+                text=line.text,
+                sample_paths=sample_paths,
+                output_dir=OUTPUTS_DIR,
+                ref_text=ref_text,
+                language=req.language,
+                output_name=f"_dlg_tmp_{idx}",
+                speed=req.speed,
+                temperature=req.temperature,
+                repetition_penalty=req.repetition_penalty,
+                output_format="wav",
+                model_size="1.7b" if req.engine == "qwen3-tts-1.7b" else "0.6b",
+            )
+        else:
+            res = engine.synthesize_f5(
+                text=line.text,
+                sample_paths=sample_paths,
+                output_dir=OUTPUTS_DIR,
+                ref_text=ref_text,
+                output_name=f"_dlg_tmp_{idx}",
+                speed=req.speed,
+                output_format="wav",
+            )
+        tmp_wav = OUTPUTS_DIR / res["files"][0]
+        audio_arr, sr = sf.read(str(tmp_wav), dtype="float32")
+        target_sr = int(sr)
+        arr = audio_arr.squeeze()
+        dur = len(arr) / float(target_sr)
+        segments.append({
+            "speaker": line.profile_name,
+            "text": line.text,
+            "start": round(cursor_sec, 3),
+            "end": round(cursor_sec + dur, 3),
+        })
+        cursor_sec += dur
+        parts.append(arr)
+        tmp_wav.unlink(missing_ok=True)
+        if idx < len(valid_lines) and req.pause_sec > 0:
+            parts.append(np.zeros(int(req.pause_sec * target_sr), dtype=np.float32))
+            cursor_sec += req.pause_sec
+
+    if not parts:
+        raise HTTPException(status_code=499, detail="Dialogue generation stopped.")
+
+    full_audio = np.concatenate(parts).astype(np.float32)
+    stamp = datetime.now().strftime("%d_%b_%I_%M_%S_%p")
+    stem = f"dialogue_{stamp}"
+    wav_path = OUTPUTS_DIR / f"{stem}.wav"
+    mp3_path = OUTPUTS_DIR / f"{stem}.mp3"
+    save_wav(wav_path, full_audio, target_sr)
+
+    files: list[str] = []
+    if req.output_format in ("both", "mp3"):
+        export_mp3(wav_path, mp3_path)
+        files.append(mp3_path.name)
+    if req.output_format in ("both", "wav"):
+        files.append(wav_path.name)
+    elif req.output_format == "mp3" and wav_path.exists():
+        wav_path.unlink()
+
+    return {
+        "stem": stem,
+        "files": files,
+        "primary_file": files[0],
+        "duration_sec": round(len(full_audio) / target_sr, 2),
+        "count": len(valid_lines),
+        "elapsed_sec": round(_time.perf_counter() - t0, 2),
+        "engine": req.engine,
+        "segments": segments,
+        "urls": {f: f"/media/outputs/{f}" for f in files},
+    }
+
+
+class TranscribeRequest(BaseModel):
+    media_url: str
+    model_id: str = DEFAULT_ASR_MODEL
+
+
+def _resolve_media_url(media_url: str) -> Path:
+    clean = media_url.split("?", 1)[0].strip()
+    if not clean.startswith("/media/"):
+        raise HTTPException(status_code=400, detail="media_url must start with /media/")
+    rel = clean[len("/media/"):]
+    parts = [p for p in rel.split("/") if p]
+    if len(parts) < 2:
+        raise HTTPException(status_code=400, detail="Invalid media_url")
+    bucket = parts[0]
+    if bucket == "raw":
+        return _safe_path(RAW_DIR, parts[1])
+    if bucket == "cleaned":
+        return _safe_path(CLEANED_DIR, parts[1])
+    if bucket == "outputs":
+        return _safe_path(OUTPUTS_DIR, parts[1])
+    if bucket == "profiles" and len(parts) >= 4 and parts[2] == "samples":
+        p_dir = _profile_dir(parts[1])
+        return _safe_path(p_dir / "samples", parts[3])
+    raise HTTPException(status_code=400, detail="Unsupported media bucket")
+
+
+@app.get("/api/audio/transcript")
+def get_saved_transcript(media_url: str) -> dict:
+    audio_path = _resolve_media_url(media_url)
+    if not audio_path.exists():
+        raise HTTPException(status_code=404, detail="Audio file not found.")
+    cached = get_cached_transcript(audio_path, TRANSCRIPTS_DIR)
+    return {"found": cached is not None, "transcript": cached}
+
+
+@app.post("/api/audio/transcribe")
+def transcribe_media_audio(req: TranscribeRequest) -> dict:
+    audio_path = _resolve_media_url(req.media_url)
+    if not audio_path.exists():
+        raise HTTPException(status_code=404, detail="Audio file not found.")
+    try:
+        return transcribe_audio(audio_path, cache_dir=TRANSCRIPTS_DIR, model_id=req.model_id or DEFAULT_ASR_MODEL)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Transcription failed: {exc}") from exc
+
+
 @app.get("/api/outputs")
 def list_outputs() -> list[dict]:
     items = _list_files(OUTPUTS_DIR, {".wav", ".mp3"})
@@ -939,6 +1223,43 @@ def delete_output(filename: str) -> dict:
     return {"deleted": filename}
 
 
+def _detect_lan_ip() -> str | None:
+    import socket
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except Exception:
+        return None
+
+
+def _detect_tailscale_ip() -> str | None:
+    import ipaddress
+    import socket
+
+    cgnat = ipaddress.ip_network("100.64.0.0/10")
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip_str = info[4][0]
+            try:
+                if ipaddress.ip_address(ip_str) in cgnat:
+                    return ip_str
+            except ValueError:
+                pass
+    except Exception:
+        pass
+    return None
+
+
 if __name__ == "__main__":
+    host = os.environ.get("HOST", "0.0.0.0")
     port = int(os.environ.get("PORT", "7860"))
-    uvicorn.run("app:app", host="127.0.0.1", port=port, reload=False)
+    lan_ip = _detect_lan_ip()
+    ts_ip = _detect_tailscale_ip()
+    print(f"SonicLab Studio (Local):     http://127.0.0.1:{port}")
+    if lan_ip:
+        print(f"SonicLab Studio (Wi-Fi LAN): http://{lan_ip}:{port}")
+    if ts_ip:
+        print(f"SonicLab Studio (Tailscale): http://{ts_ip}:{port}")
+    uvicorn.run("app:app", host=host, port=port, reload=False)

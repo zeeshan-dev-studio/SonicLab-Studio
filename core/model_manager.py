@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -70,7 +72,7 @@ class ModelSpec:
             return [
                 hf / "models--Qwen--Qwen3-TTS-12Hz-1.7B-VoiceDesign",
             ]
-        return []
+        return [hf / f"models--{repo.replace('/', '--')}" for repo in self.repo_ids if "/" in repo]
 
 
 MODEL_CATALOG: tuple[ModelSpec, ...] = (
@@ -114,6 +116,16 @@ MODEL_CATALOG: tuple[ModelSpec, ...] = (
         languages="10 languages",
         requires_training=False,
     ),
+    ModelSpec(
+        id="whisper-large-v3-turbo",
+        name="Whisper Large v3 Turbo (ASR)",
+        engine="whisper-asr",
+        description="High-accuracy local speech-to-text transcription with word-level timestamps for live transcript highlighting.",
+        repo_ids=("openai/whisper-large-v3-turbo",),
+        estimated_bytes=int(1.62 * 1024**3),
+        languages="99 languages (Whisper)",
+        requires_training=False,
+    ),
 )
 
 MODEL_BY_ID: dict[str, ModelSpec] = {m.id: m for m in MODEL_CATALOG}
@@ -138,10 +150,83 @@ class ModelManager:
     def __init__(self, voice_engine: Any) -> None:
         self._engine = voice_engine
         self._lock = threading.Lock()
-        self._downloads: dict[str, DownloadState] = {m.id: DownloadState() for m in MODEL_CATALOG}
+        self._custom_path = Path(__file__).resolve().parent.parent / "custom_models.json"
+        self._custom_specs: dict[str, ModelSpec] = self._load_custom_specs()
+        self._downloads: dict[str, DownloadState] = {
+            m.id: DownloadState() for m in (*MODEL_CATALOG, *self._custom_specs.values())
+        }
+
+    def _load_custom_specs(self) -> dict[str, ModelSpec]:
+        if not self._custom_path.exists():
+            return {}
+        try:
+            raw = json.loads(self._custom_path.read_text(encoding="utf-8"))
+            out: dict[str, ModelSpec] = {}
+            for item in raw:
+                spec = ModelSpec(
+                    id=item["id"],
+                    name=item["name"],
+                    engine=item.get("engine", "qwen3-tts"),
+                    description=item.get("description", ""),
+                    repo_ids=(item["repo_id"],),
+                    estimated_bytes=int(item.get("estimated_bytes", int(2.5 * 1024**3))),
+                    languages=item.get("languages", "Custom HF"),
+                    requires_training=False,
+                )
+                out[spec.id] = spec
+            return out
+        except Exception:
+            return {}
+
+    def _save_custom_specs(self) -> None:
+        payload = [
+            {
+                "id": s.id,
+                "name": s.name,
+                "engine": s.engine,
+                "description": s.description,
+                "repo_id": s.repo_ids[0],
+                "estimated_bytes": s.estimated_bytes,
+                "languages": s.languages,
+            }
+            for s in self._custom_specs.values()
+        ]
+        self._custom_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def _all_specs(self) -> list[ModelSpec]:
+        return [*MODEL_CATALOG, *self._custom_specs.values()]
+
+    def _get_spec(self, model_id: str) -> ModelSpec | None:
+        return MODEL_BY_ID.get(model_id) or self._custom_specs.get(model_id)
+
+    def add_custom_model(self, name: str, repo_id: str, adapter: str = "qwen3-clone", notes: str = "") -> dict:
+        clean_name = name.strip()
+        clean_repo = repo_id.strip()
+        if not clean_name or "/" not in clean_repo:
+            raise ValueError("Provide a display name and valid HuggingFace repo ID (e.g. Org/Model).")
+        slug = re.sub(r"[^a-z0-9-]+", "-", clean_name.lower()).strip("-") or "custom-model"
+        mid = f"custom-{slug}"
+        if self._get_spec(mid):
+            raise ValueError(f"Model '{mid}' already exists.")
+        spec = ModelSpec(
+            id=mid,
+            name=clean_name,
+            engine=adapter,
+            description=notes.strip() or f"Custom HuggingFace model ({clean_repo})",
+            repo_ids=(clean_repo,),
+            estimated_bytes=int(2.5 * 1024**3),
+            languages="Custom",
+            requires_training=False,
+        )
+        with self._lock:
+            self._custom_specs[mid] = spec
+            self._downloads[mid] = DownloadState()
+            self._save_custom_specs()
+        return {"id": spec.id, "name": spec.name, "repo_id": clean_repo, "engine": adapter}
 
     def is_cached(self, model_id: str) -> bool:
         from core.voice_engine import (
+            _dir_has_large_weights,
             is_f5_cached,
             is_qwen3_17b_cached,
             is_qwen3_cached,
@@ -156,6 +241,9 @@ class ModelManager:
             return is_qwen3_17b_cached()
         if model_id == "qwen3-voicedesign":
             return is_qwen3_voicedesign_cached()
+        spec = self._get_spec(model_id)
+        if spec:
+            return any(_dir_has_large_weights(d, 50.0) for d in spec.cache_dirs())
         return False
 
     def is_loaded(self, model_id: str) -> bool:
@@ -167,6 +255,10 @@ class ModelManager:
             return self._engine.is_qwen3_17b_loaded
         if model_id == "qwen3-voicedesign":
             return self._engine.is_qwen3_vd_loaded
+        if model_id == "whisper-large-v3-turbo":
+            from core.transcriber import is_transcriber_loaded
+
+            return is_transcriber_loaded()
         return False
 
     def disk_bytes(self, spec: ModelSpec) -> int:
@@ -174,7 +266,7 @@ class ModelManager:
 
     def list_models(self) -> list[dict]:
         items: list[dict] = []
-        for spec in MODEL_CATALOG:
+        for spec in self._all_specs():
             with self._lock:
                 st = self._downloads[spec.id]
                 dl_info = {
@@ -210,7 +302,7 @@ class ModelManager:
     def start_download(self, model_ids: list[str]) -> list[str]:
         started: list[str] = []
         for mid in model_ids:
-            spec = MODEL_BY_ID.get(mid)
+            spec = self._get_spec(mid)
             if not spec:
                 raise ValueError(f"Unknown model id: {mid}")
             with self._lock:
@@ -237,7 +329,7 @@ class ModelManager:
         return started
 
     def cancel_download(self, model_id: str) -> bool:
-        if model_id not in MODEL_BY_ID:
+        if not self._get_spec(model_id):
             raise ValueError(f"Unknown model id: {model_id}")
         with self._lock:
             st = self._downloads[model_id]
@@ -316,6 +408,13 @@ class ModelManager:
                 t1 = self._compute_hf_repo_total("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign")
                 if t1 > 0:
                     total_bytes = t1
+            elif spec.id == "whisper-large-v3-turbo":
+                t1 = self._compute_hf_repo_total(
+                    "openai/whisper-large-v3-turbo",
+                    ["*.safetensors", "*.json", "*.txt", "tokenizer*", "vocab*", "merges*"],
+                )
+                if t1 > 0:
+                    total_bytes = t1
 
             with self._lock:
                 st = self._downloads[spec.id]
@@ -350,6 +449,13 @@ class ModelManager:
                 snapshot_download(repo_id="Qwen/Qwen3-TTS-12Hz-1.7B-Base")
             elif spec.id == "qwen3-voicedesign":
                 snapshot_download(repo_id="Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign")
+            elif spec.id == "whisper-large-v3-turbo":
+                snapshot_download(
+                    repo_id="openai/whisper-large-v3-turbo",
+                    ignore_patterns=["*.msgpack", "*.h5", "*.ot", "flax_*", "tf_*"],
+                )
+            elif spec.repo_ids:
+                snapshot_download(repo_id=spec.repo_ids[0])
 
             done_event.set()
             monitor.join(timeout=1.0)
@@ -380,7 +486,7 @@ class ModelManager:
                 st.message = str(exc)
 
     def delete_model(self, model_id: str) -> dict:
-        spec = MODEL_BY_ID.get(model_id)
+        spec = self._get_spec(model_id)
         if not spec:
             raise ValueError(f"Unknown model id: {model_id}")
         with self._lock:
@@ -399,7 +505,12 @@ class ModelManager:
                 shutil.rmtree(d, ignore_errors=False)
 
         with self._lock:
-            self._downloads[model_id] = DownloadState(status="idle", message="Deleted from disk.")
+            if model_id in self._custom_specs:
+                del self._custom_specs[model_id]
+                self._downloads.pop(model_id, None)
+                self._save_custom_specs()
+            else:
+                self._downloads[model_id] = DownloadState(status="idle", message="Deleted from disk.")
         return {"deleted": model_id, "freed_bytes": removed_bytes}
 
     def load_model(self, model_id: str) -> dict:

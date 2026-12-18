@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowRight, AudioWaveform, Download, Film, Mic, Play, Plus, RefreshCw, RotateCcw, Scissors, SlidersHorizontal, Square, Trash2, Upload, Wand2, X } from "lucide-react";
+import { ArrowRight, AudioWaveform, Clock, Download, Film, Mic, Play, Plus, RefreshCw, RotateCcw, Scissors, SlidersHorizontal, Square, Trash2, Upload, Wand2, X } from "lucide-react";
 import { api, formatDateTimeStamp } from "../lib/api";
+import { ControlHint } from "../components/ControlHint";
+import { StudioSlider } from "../components/StudioSlider";
+import { useElapsedTimer } from "../lib/useElapsedTimer";
 import { StudioPlayer } from "../components/StudioPlayer";
 import { WaveformCanvas } from "../components/WaveformCanvas";
 import type { AudioFileItem, InspectResult, VoiceProfile } from "../types/studio";
@@ -56,6 +59,7 @@ export function EditorTab({
   const [chkDenoise, setChkDenoise] = useState(true);
   const [chkSilence, setChkSilence] = useState(true);
   const [processing, setProcessing] = useState(false);
+  const editTimer = useElapsedTimer();
   const [cropping, setCropping] = useState(false);
 
   // Mic recording
@@ -243,6 +247,7 @@ export function EditorTab({
       return showToast("End (sec) must be greater than Start (sec).", true);
     }
     setProcessing(true);
+    editTimer.startTimer();
     try {
       const res = await api<InspectResult>("/api/audio/edit", {
         method: "POST",
@@ -275,6 +280,7 @@ export function EditorTab({
     } catch (err) {
       showToast((err as Error).message, true);
     } finally {
+      editTimer.stopTimer();
       setProcessing(false);
     }
   };
@@ -532,32 +538,51 @@ export function EditorTab({
             <input id="ed-end" type="number" step={0.5} min={0} placeholder="Full" value={endSec} onChange={(e) => setEndSec(e.target.value)} className="px-3 py-1.5 rounded-lg bg-[var(--studio-well)] border border-[var(--studio-border)] text-sm" />
             <span className="text-[11px] text-[var(--studio-hint)]">Keep 15–25s of natural speech for best accent capture.</span>
           </div>
+          <StudioSlider
+            label="Denoise Strength"
+            valueDisplay={`${Math.round(denoise * 100)}%`}
+            value={denoise}
+            min={0}
+            max={1}
+            step={0.05}
+            onChange={setDenoise}
+            tooltip="How aggressively background hiss, fan noise, or static is removed. Too high can make voices sound muffled."
+          />
+          <StudioSlider
+            label="Silence Threshold"
+            valueDisplay={`${silenceDb} dB`}
+            value={silenceDb}
+            min={12}
+            max={50}
+            step={1}
+            onChange={(v) => setSilenceDb(Math.round(v))}
+            tooltip="Sounds quieter than this level are treated as dead air and trimmed when Remove Silences is checked."
+          />
+          <StudioSlider
+            label="Speed"
+            valueDisplay={`${speed.toFixed(2)}x`}
+            value={speed}
+            min={0.7}
+            max={1.4}
+            step={0.05}
+            onChange={setSpeed}
+            tooltip="Speeds up or slows down the cleaned clip before saving."
+          />
+          <StudioSlider
+            label="Pitch Shift"
+            valueDisplay={`${pitch.toFixed(1)} st`}
+            value={pitch}
+            min={-6}
+            max={6}
+            step={0.5}
+            onChange={setPitch}
+            tooltip="Adjusts the voice pitch up or down in semitones."
+          />
           <div className="flex flex-col gap-1">
-            <label className="text-xs font-semibold text-[var(--studio-muted)]">
-              Denoise Strength: <span className="font-mono text-[var(--studio-text)]">{Math.round(denoise * 100)}%</span>
+            <label htmlFor="ed-hp" className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--studio-muted)]">
+              High-Pass Cutoff (Hz)
+              <ControlHint label="High-Pass Cutoff" text="Cuts out low rumble (like AC hum, wind, or desk bumps) below this frequency. 80 Hz is ideal for speech." />
             </label>
-            <input type="range" min={0} max={1} step={0.05} value={denoise} onChange={(e) => setDenoise(parseFloat(e.target.value))} className="studio-range" />
-          </div>
-          <div className="flex flex-col gap-1">
-            <label className="text-xs font-semibold text-[var(--studio-muted)]">
-              Silence Threshold: <span className="font-mono text-[var(--studio-text)]">{silenceDb} dB</span>
-            </label>
-            <input type="range" min={12} max={50} step={1} value={silenceDb} onChange={(e) => setSilenceDb(parseInt(e.target.value, 10))} className="studio-range" />
-          </div>
-          <div className="flex flex-col gap-1">
-            <label className="text-xs font-semibold text-[var(--studio-muted)]">
-              Speed: <span className="font-mono text-[var(--studio-text)]">{speed.toFixed(2)}x</span>
-            </label>
-            <input type="range" min={0.7} max={1.4} step={0.05} value={speed} onChange={(e) => setSpeed(parseFloat(e.target.value))} className="studio-range" />
-          </div>
-          <div className="flex flex-col gap-1">
-            <label className="text-xs font-semibold text-[var(--studio-muted)]">
-              Pitch Shift: <span className="font-mono text-[var(--studio-text)]">{pitch.toFixed(1)} st</span>
-            </label>
-            <input type="range" min={-6} max={6} step={0.5} value={pitch} onChange={(e) => setPitch(parseFloat(e.target.value))} className="studio-range" />
-          </div>
-          <div className="flex flex-col gap-1">
-            <label htmlFor="ed-hp" className="text-xs font-semibold text-[var(--studio-muted)]">High-Pass Cutoff (Hz)</label>
             <input id="ed-hp" type="number" min={20} max={300} value={highpassHz} onChange={(e) => setHighpassHz(parseInt(e.target.value, 10) || 80)} className="px-3 py-1.5 rounded-lg bg-[var(--studio-well)] border border-[var(--studio-border)] text-sm" />
           </div>
           <div className="flex flex-col gap-1">
@@ -581,7 +606,7 @@ export function EditorTab({
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white transition cursor-pointer"
           >
             <Wand2 className="w-4 h-4" />
-            {processing ? "Processing..." : "Apply Filters & Save to Profile"}
+            {processing ? `Processing... ${editTimer.elapsedSec.toFixed(1)}s` : "Apply Filters & Save to Profile"}
           </button>
           <button
             type="button"
@@ -648,7 +673,15 @@ export function EditorTab({
 
         <div className="rounded-xl bg-[var(--studio-well)] border border-[var(--studio-border)] p-3 flex flex-col gap-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span>Cleaned / Cropped Waveform</span>
+            <span className="inline-flex items-center gap-2">
+              <span>Cleaned / Cropped Waveform</span>
+              {(processing || editTimer.lastElapsedSec !== null) && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold bg-emerald-500/15 border border-emerald-500/30 text-emerald-400">
+                  <Clock className="w-3 h-3" />
+                  {processing ? `${editTimer.elapsedSec.toFixed(1)}s` : `Processed in ${(editTimer.lastElapsedSec ?? 0).toFixed(1)}s`}
+                </span>
+              )}
+            </span>
             <span className="font-mono text-[var(--studio-muted)]">
               {cleanedResult
                 ? cleanedResult.stats.duration_sec > 0

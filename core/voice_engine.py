@@ -122,16 +122,15 @@ def _fmt_num(val: float, decimals: int = 2) -> str:
 def build_output_stem(
     output_name: str,
     profile_name: str,
-    engine_tag: str,
-    settings_tag: str,
+    engine_tag: str = "",
+    settings_tag: str = "",
 ) -> str:
-    """Build a descriptive, filesystem-safe output stem including profile, engine, and settings."""
-    prof = sanitize_name(profile_name, "voice")
-    stamp = datetime.now().strftime("%d_%b_%Y_%I_%M_%p")
+    """Build a clean, filesystem-safe output stem without verbose config tags."""
     if output_name.strip():
-        custom = sanitize_name(output_name, "clip")
-        return f"{custom}_{prof}_{engine_tag}_{settings_tag}"
-    return f"{prof}_{engine_tag}_{settings_tag}_{stamp}"
+        return sanitize_name(output_name, "clip")
+    prof = sanitize_name(profile_name, "voice")
+    stamp = datetime.now().strftime("%d_%b_%I_%M_%S_%p")
+    return f"{prof}_{stamp}"
 
 
 class GenerationCancelledError(Exception):

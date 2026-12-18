@@ -12,6 +12,8 @@ audio_cleaned/
 voice_profiles/
 outputs/
 video_crops/
+transcripts_cache/
+custom_models.json
 
 # Node / Frontend Dependencies
 frontend/node_modules/
